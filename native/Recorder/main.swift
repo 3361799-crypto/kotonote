@@ -283,6 +283,8 @@ final class RollingWavWriter {
     private var latestRmsDb: Double = -60.0
     private var isStopped: Bool = false
     private var interruptions: [Interruption] = []
+    private var resumedAfter: Double?  // when earlier audio ended, until the first new sample arrives
+    private var storedAnything = false
     private var lastWriteErrorTs: Double = 0
     private var cachedDiskFreeGb: Double = -1
     private var lastDiskCheckTs: Double = 0
@@ -297,14 +299,14 @@ final class RollingWavWriter {
         try FileManager.default.createDirectory(atPath: audioDir, withIntermediateDirectories: true)
         cachedDiskFreeGb = diskFreeGB(at: audioDir)
         lastDiskCheckTs = Date().timeIntervalSince1970
-        loadExistingState()
-        try openPartIfNeeded()
-        writeManifest(recording: true)
+        // Parts are created when sound arrives, so failed starts leave no empty files behind
+        if !loadExistingState() { writeManifest(recording: true) }
     }
 
     /// Resume a session without ever touching audio that is already on disk.
     /// Files are authoritative: the manifest may be missing, unreadable, or slightly behind them.
-    private func loadExistingState() {
+    /// Returns whether a readable manifest was found.
+    private func loadExistingState() -> Bool {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let manifestPath = (audioDir as NSString).appendingPathComponent("manifest.json")
@@ -335,14 +337,8 @@ final class RollingWavWriter {
         }
         totalSamples = start
         interruptions = previous?.interruptions ?? []
-        if totalSamples > 0 {
-            interruptions.append(Interruption(
-                atSample: totalSamples,
-                startTs: max(previous?.lastSavedTs ?? 0, lastModified),
-                endTs: Date().timeIntervalSince1970,
-                reason: "recorder_restarted"
-            ))
-        }
+        if totalSamples > 0 { resumedAfter = max(previous?.lastSavedTs ?? 0, lastModified) }
+        return previous != nil
     }
 
     private func repairHeader(filename: String, samples: Int64?) {
@@ -504,6 +500,16 @@ final class RollingWavWriter {
             events.append(["type": "error", "message": message, "ts": now])
         }
 
+        if let endedAt = resumedAfter {
+            resumedAfter = nil
+            interruptions.append(Interruption(
+                atSample: totalSamples,
+                startTs: endedAt,
+                endTs: Date().timeIntervalSince1970,
+                reason: "recorder_restarted"
+            ))
+        }
+
         // Compute RMS
         var sumSq: Double = 0
         for i in 0..<samples.count {
@@ -545,6 +551,7 @@ final class RollingWavWriter {
             let samplesWritten = Int64(written / 2)
             currentPartSamples += samplesWritten
             totalSamples += samplesWritten
+            storedAnything = storedAnything || samplesWritten > 0
             offset += toWrite
 
             if currentPartSamples >= maxSamplesPerPart {
@@ -587,7 +594,8 @@ final class RollingWavWriter {
         }
         isStopped = true
         closeCurrentPartLocked()
-        writeManifest(recording: false)
+        // Without new audio, keep the previous manifest: its save time marks when the outage began
+        if storedAnything || totalSamples == 0 { writeManifest(recording: false) }
         return (totalSamples, Double(totalSamples) / Double(sampleRate))
     }
 }

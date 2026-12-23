@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -9,11 +10,13 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from .config import DEFAULT_DATA_DIR
 from .furigana import is_valid_ruby_for_plain
-from .proofread_guard import evaluate_refinement_guard
+from .proofread_guard import GuardResult, evaluate_refinement_guard
+
+log = logging.getLogger("kotonote.storage")
 
 
 def sanitize_filename(name: str) -> str:
@@ -372,6 +375,13 @@ class SessionStorage:
                 conn.execute("ALTER TABLE segments ADD COLUMN image_relpath TEXT DEFAULT NULL")
             if "version" not in cols:
                 conn.execute("ALTER TABLE segments ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+            if "user_locked" not in cols:
+                conn.execute("ALTER TABLE segments ADD COLUMN user_locked INTEGER NOT NULL DEFAULT 0")
+            dcols = {r["name"] for r in conn.execute("PRAGMA table_info(draft_state)").fetchall()}
+            if "resume_sample" not in dcols:
+                conn.execute("ALTER TABLE draft_state ADD COLUMN resume_sample INTEGER NOT NULL DEFAULT 0")
+            if "held_tail" not in dcols:
+                conn.execute("ALTER TABLE draft_state ADD COLUMN held_tail TEXT NOT NULL DEFAULT ''")
             lcols = {r["name"] for r in conn.execute("PRAGMA table_info(lookups)").fetchall()}
             if "segment_version" not in lcols:
                 conn.execute("ALTER TABLE lookups ADD COLUMN segment_version INTEGER NOT NULL DEFAULT 1")
@@ -407,7 +417,11 @@ class SessionStorage:
             seg_id = cur.lastrowid
             row = conn.execute("SELECT * FROM segments WHERE id = ?", (seg_id,)).fetchone()
             seg = dict(row)
-        self.sync_transcript_md()
+        try:
+            self.sync_transcript_md()
+        except OSError:
+            # The line is safe in the database; an error here would make the caller add it twice
+            log.exception("could not update transcript.md")
         return seg
 
     def edit_segment(
@@ -423,7 +437,7 @@ class SessionStorage:
                 """
                 UPDATE segments
                 SET edited_text = ?, ruby_text = ?, refined_candidate = NULL,
-                    refined_ruby_candidate = NULL, refine_reason = NULL,
+                    refined_ruby_candidate = NULL, refine_reason = NULL, user_locked = 1,
                     version = COALESCE(version, 1) + 1,
                     status = CASE WHEN status = 'refine_conflict' THEN 'final' ELSE status END
                 WHERE id = ?
@@ -444,6 +458,7 @@ class SessionStorage:
         ruby_text: Optional[str] = None,
         prev_text: str = "",
         next_text: str = "",
+        handout_terms: Sequence[str] = (),
         furigana_fn: Optional[Callable[[str], str]] = None,
     ) -> Optional[dict[str, Any]]:
         """Apply AI batch correction + contextual furigana under the 4-layer Japanese safety guard."""
@@ -455,8 +470,17 @@ class SessionStorage:
             if not row or row["edited_text"]:
                 # Manual student edits always win; discard stale AI suggestions
                 return None
-            orig = (row["raw_text"] or row["text"] or "").strip()
-            guard = evaluate_refinement_guard(orig, cleaned, prev_text=prev_text, next_text=next_text)
+            if row["user_locked"]:
+                # The user already decided on this wording; only its furigana may still improve
+                orig = (row["text"] or "").strip()
+                if cleaned != orig:
+                    return None
+                guard = GuardResult("noop")
+            else:
+                orig = (row["raw_text"] or row["text"] or "").strip()
+                guard = evaluate_refinement_guard(
+                    orig, cleaned, prev_text=prev_text, next_text=next_text, handout_terms=handout_terms
+                )
 
             if guard.decision == "noop":
                 # Text unchanged — still upgrade contextual furigana if valid for orig!
@@ -483,7 +507,8 @@ class SessionStorage:
                     (orig, cleaned, cand_ruby, guard.reason, segment_id),
                 )
             else:
-                # auto_apply: safe small Chinese-only typo fix (<=30% edit distance)
+                # auto_apply: same-sounding Chinese typo fix, applied to the original line
+                cleaned = guard.text or cleaned
                 new_ruby = ruby_text if (ruby_text and is_valid_ruby_for_plain(ruby_text, cleaned)) else None
                 if not new_ruby and furigana_fn:
                     new_ruby = furigana_fn(cleaned)
@@ -525,7 +550,7 @@ class SessionStorage:
                     UPDATE segments
                     SET text = ?, ruby_text = ?, refined_candidate = NULL,
                         refined_ruby_candidate = NULL, refine_reason = NULL,
-                        version = COALESCE(version, 1) + 1, status = 'refined'
+                        version = COALESCE(version, 1) + 1, status = 'refined', user_locked = 1
                     WHERE id = ?
                     """,
                     (cand, cand_ruby, segment_id),
@@ -535,7 +560,7 @@ class SessionStorage:
                     """
                     UPDATE segments
                     SET refined_candidate = NULL, refined_ruby_candidate = NULL,
-                        refine_reason = NULL, status = 'final'
+                        refine_reason = NULL, status = 'final', user_locked = 1
                     WHERE id = ?
                     """,
                     (segment_id,),
@@ -548,7 +573,8 @@ class SessionStorage:
                     UPDATE segments
                     SET text = ?, ruby_text = ?, refined_candidate = NULL,
                         refined_ruby_candidate = NULL, refine_reason = NULL,
-                        edited_text = NULL, version = COALESCE(version, 1) + 1, status = 'final'
+                        edited_text = NULL, version = COALESCE(version, 1) + 1, status = 'final',
+                        user_locked = 1
                     WHERE id = ?
                     """,
                     (raw, raw_ruby, segment_id),
@@ -720,17 +746,29 @@ class SessionStorage:
         start_sec: float,
         end_sec: float,
         processed_sample: int,
+        resume_sample: Optional[int] = None,
+        held_tail: Optional[tuple[int, int, str]] = None,
     ) -> None:
+        """After a crash, commit held_tail and continue at resume_sample: nothing is lost or repeated."""
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 UPDATE draft_state
                 SET text = ?, start_sample = ?, end_sample = ?, start_sec = ?, end_sec = ?,
-                    processed_sample = ?, updated_at = ?
+                    processed_sample = ?, resume_sample = ?, held_tail = ?, updated_at = ?
                 WHERE id = 1
                 """,
-                (text, start_sample, end_sample, start_sec, end_sec, processed_sample, time.time()),
+                (
+                    text, start_sample, end_sample, start_sec, end_sec, processed_sample,
+                    processed_sample if resume_sample is None else resume_sample,
+                    json.dumps(held_tail, ensure_ascii=False) if held_tail else "", time.time(),
+                ),
             )
+
+    def get_resume_point(self) -> tuple[int, Optional[tuple[int, int, str]]]:
+        draft = self.get_draft()
+        tail = json.loads(draft["held_tail"]) if draft.get("held_tail") else None
+        return int(draft.get("resume_sample") or 0), tuple(tail) if tail else None
 
     def get_draft(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
@@ -758,6 +796,13 @@ class SessionStorage:
         q += " ORDER BY start_sample ASC"
         with self._lock, self._connect() as conn:
             return [dict(r) for r in conn.execute(q).fetchall()]
+
+    def shrink_gap(self, gap_id: int, start_sample: int, start_sec: float) -> None:
+        """Record progress, so an interrupted backfill neither repeats nor loses text."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE gaps SET start_sample = ?, start_sec = ? WHERE id = ?", (start_sample, start_sec, gap_id)
+            )
 
     def mark_gap(self, gap_id: int, status: str) -> None:
         with self._lock, self._connect() as conn:

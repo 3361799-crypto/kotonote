@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
+import hmac
+import json
+import logging
 import os
+import secrets
+import signal
 import socket
 import subprocess
 from contextlib import asynccontextmanager
@@ -15,11 +21,19 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .config import LLMTargetSettings, SettingsStore, detect_google_drive_archive_dir, estimate_cost_info
-from .session_manager import SessionManager
+from .recorder_supervisor import read_json, write_json_atomic
+from .runtime import BackendRuntime, exit_when_orphaned
+from .session_manager import CLOSE_ACCESS_ENDED, SessionManager
 from .storage import SessionIndexDB
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+for noisy in ("httpx", "httpcore", "uvicorn.access"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 
 AUTH_TOKEN = os.environ.get("KOTONOTE_TOKEN", "").strip()
 SERVER_PORT = int(os.environ.get("KOTONOTE_PORT", "18765"))
+# Set by the app. The backend then follows the app's lifetime instead of outliving it
+PARENT_PID = int(os.environ.get("KOTONOTE_PARENT_PID", "0") or 0)
 ROOT_DIR = Path(__file__).resolve().parents[2]
 FRONTEND_DIR = Path(os.environ.get("KOTONOTE_FRONTEND_DIR", str(ROOT_DIR / "frontend")))
 RECORDER_BIN = Path(os.environ.get("KOTONOTE_RECORDER_BIN", str(ROOT_DIR / "build" / "kotonote-recorder")))
@@ -29,8 +43,11 @@ FURIGANA_BIN = Path(os.environ.get("KOTONOTE_FURIGANA_BIN", str(ROOT_DIR / "buil
 
 # LAN access for iPad companion is OFF by default and toggled explicitly from Mac UI
 lan_access_enabled: bool = False
+# The iPad never gets the Mac's token. Its own is replaced whenever access is switched off
+ipad_token: str = secrets.token_urlsafe(24)
 
 settings_store = SettingsStore()
+runtime = BackendRuntime(settings_store.support_dir / "runtime")
 index_db = SessionIndexDB()
 manager = SessionManager(
     settings_store=settings_store,
@@ -103,39 +120,78 @@ def _generate_qr_base64(text: str) -> str:
     return ""
 
 
+def client_role(host: Optional[str], supplied: Optional[str]) -> Optional[str]:
+    """'mac' or 'ipad', or None if the token is wrong. A Mac token is only valid on the Mac itself."""
+    token = (supplied or "").strip()
+    if _is_loopback(host) and (not AUTH_TOKEN or hmac.compare_digest(token.encode(), AUTH_TOKEN.encode())):
+        return "mac"
+    if lan_access_enabled and hmac.compare_digest(token.encode(), ipad_token.encode()):
+        return "ipad"
+    return None
+
+
 def verify_token(
     request: Request,
     x_kotonote_token: Optional[str] = Header(default=None),
     token: Optional[str] = Query(default=None),
-) -> None:
+) -> str:
     client_host = request.client.host if request.client else None
     if not _is_loopback(client_host) and not lan_access_enabled:
         raise HTTPException(status_code=403, detail="iPad 局域网协作未开启")
-    if not AUTH_TOKEN:
-        return
-    supplied = (x_kotonote_token or token or "").strip()
-    if supplied != AUTH_TOKEN:
+    role = client_role(client_host, x_kotonote_token or token)
+    if role is None:
         raise HTTPException(status_code=401, detail="Unauthorized local client")
+    return role
 
 
-def verify_mac_only(
-    request: Request,
-    x_kotonote_token: Optional[str] = Header(default=None),
-    token: Optional[str] = Query(default=None),
-) -> None:
-    verify_token(request, x_kotonote_token, token)
-    client_host = request.client.host if request.client else None
-    if not _is_loopback(client_host):
+def verify_mac_only(role: str = Depends(verify_token)) -> None:
+    if role != "mac":
         raise HTTPException(status_code=403, detail="此操作仅限 Mac 主机执行")
+
+
+def _lan_state_path() -> Path:
+    return runtime.dir / "ipad.json"
+
+
+def _launch_id() -> str:
+    return hashlib.sha256(AUTH_TOKEN.encode()).hexdigest()
+
+
+def _save_lan_state() -> None:
+    write_json_atomic(
+        _lan_state_path(), {"launch": _launch_id(), "enabled": lan_access_enabled, "token": ipad_token}
+    )
+    _lan_state_path().chmod(0o600)
+
+
+def _restore_lan_state() -> None:
+    """After a backend crash the iPad stays connected; a new launch of the app starts with access off."""
+    global lan_access_enabled, ipad_token
+    state = read_json(_lan_state_path())
+    if AUTH_TOKEN and state and state.get("launch") == _launch_id() and state.get("enabled") and state.get("token"):
+        lan_access_enabled, ipad_token = True, str(state["token"])
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    runtime.acquire()
+    _restore_lan_state()
     manager.start_background_tasks()
+    watcher = (
+        asyncio.create_task(
+            exit_when_orphaned(PARENT_PID, lambda: manager.is_recording, lambda: manager.shutdown(end_class=True))
+        )
+        if PARENT_PID
+        else None
+    )
     try:
         yield
     finally:
-        await manager.shutdown()
+        if watcher:
+            watcher.cancel()
+        # Only a deliberate quit (/api/shutdown) ends the class; any other exit leaves the recorder running
+        await manager.shutdown(end_class=False)
+        runtime.release()
 
 
 app = FastAPI(title="KotoNote Local Server", lifespan=lifespan)
@@ -248,24 +304,30 @@ class TestLLMReq(BaseModel):
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return {"ok": True, "recording": manager.is_recording, "asr_state": manager.local_asr.state}
+    return {
+        "ok": True,
+        "pid": os.getpid(),
+        "recording": manager.is_recording,
+        "recorder_problem": manager.recorder.problem,
+        "asr_state": manager.local_asr.state,
+    }
 
 
 @app.get("/", response_class=HTMLResponse)
 async def index_page(request: Request, token: Optional[str] = Query(default=None)):
     client_host = request.client.host if request.client else None
-    if not _is_loopback(client_host):
+    role = client_role(client_host, token)
+    if not _is_loopback(client_host) and role is None:
         if not lan_access_enabled:
             return HTMLResponse("<h3>iPad 协作未开启</h3><p>请在 Mac 端 KotoNote 顶栏点击「📱 iPad」开启局域网协作。</p>", status_code=403)
-        if AUTH_TOKEN and (token or "").strip() != AUTH_TOKEN:
-            return HTMLResponse("<h3>无效访问令牌</h3><p>请重新扫描 Mac 端 KotoNote 显示的二维码。</p>", status_code=401)
+        return HTMLResponse("<h3>无效访问令牌</h3><p>请重新扫描 Mac 端 KotoNote 显示的二维码。</p>", status_code=401)
     html_path = FRONTEND_DIR / "index.html"
     if not html_path.exists():
         return HTMLResponse("<h3>Frontend missing</h3>", status_code=500)
     html = html_path.read_text(encoding="utf-8")
-    if AUTH_TOKEN and token == AUTH_TOKEN:
-        inject = f"<script>window.__KOTONOTE_TOKEN__ = {AUTH_TOKEN!r};</script></head>"
-        html = html.replace("</head>", inject, 1)
+    if role and token:
+        values = f"window.__KOTONOTE_TOKEN__ = {json.dumps(token)}; window.__KOTONOTE_ROLE__ = {json.dumps(role)};"
+        html = html.replace("</head>", f"<script>{values}</script></head>", 1)
     return HTMLResponse(html)
 
 
@@ -273,10 +335,7 @@ async def index_page(request: Request, token: Optional[str] = Query(default=None
 async def get_lan_info(request: Request) -> dict[str, Any]:
     port = request.url.port or SERVER_PORT
     ips = _list_lan_ips()
-    urls = [
-        f"http://{ip}:{port}/?token={AUTH_TOKEN}&mode=ipad" if AUTH_TOKEN else f"http://{ip}:{port}/?mode=ipad"
-        for ip in ips
-    ]
+    urls = [f"http://{ip}:{port}/?token={ipad_token}&mode=ipad" for ip in ips] if lan_access_enabled else []
     primary_url = urls[0] if urls else ""
     qr_b64 = _generate_qr_base64(primary_url) if primary_url else ""
     return {
@@ -291,24 +350,32 @@ async def get_lan_info(request: Request) -> dict[str, Any]:
 
 @app.post("/api/lan/toggle", dependencies=[Depends(verify_mac_only)])
 async def toggle_lan(req: LanToggleReq, request: Request) -> dict[str, Any]:
-    global lan_access_enabled
+    global lan_access_enabled, ipad_token
     lan_access_enabled = bool(req.enabled)
+    if not lan_access_enabled:
+        ipad_token = secrets.token_urlsafe(24)
+        manager.close_clients(CLOSE_ACCESS_ENDED, role="ipad")
+    _save_lan_state()
     return await get_lan_info(request)
 
 
-@app.get("/api/bootstrap", dependencies=[Depends(verify_token)])
-async def bootstrap() -> dict[str, Any]:
+@app.get("/api/bootstrap")
+async def bootstrap(role: str = Depends(verify_token)) -> dict[str, Any]:
     sessions = index_db.list_sessions(limit=20)
     latest_id = sessions[0]["id"] if sessions else None
+    settings = settings_store.current.to_dict()
+    if role != "mac":
+        for private in ("agy_path", "codex_path", "google_drive_dir"):
+            settings.pop(private, None)
     return {
-        "settings": settings_store.current.to_dict(),
+        "settings": settings,
         "active_session_id": manager.active_session_id,
         "latest_session_id": latest_id,
         "recording": manager.is_recording,
     }
 
 
-@app.get("/api/settings", dependencies=[Depends(verify_token)])
+@app.get("/api/settings", dependencies=[Depends(verify_mac_only)])
 async def get_settings() -> dict[str, Any]:
     cur = settings_store.current
     gd = detect_google_drive_archive_dir(cur.google_drive_dir)
@@ -321,7 +388,7 @@ async def get_settings() -> dict[str, Any]:
     }
 
 
-@app.put("/api/settings", dependencies=[Depends(verify_token)])
+@app.put("/api/settings", dependencies=[Depends(verify_mac_only)])
 async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
     prev_provider = settings_store.current.asr.provider
     prev_model = settings_store.current.asr.local_model
@@ -337,11 +404,9 @@ async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail=f"无法切换到 {target_provider}：{msg}（已保留原转写服务）")
 
     cur = settings_store.update(patch)
-    # Reset cloud fallback flag when user updates ASR settings so new config takes effect immediately
-    manager._cloud_fallback_active = False
-    # Reset local streaming window cleanly if model switched
-    if cur.asr.provider == "local_qwen3" and cur.asr.local_model != prev_model:
-        manager.local_asr.reset_stream()
+    if cur.asr.local_model != prev_model:
+        # Loading the new model finishes the open window with the old one, so no text is lost
+        manager.clear_model_override()
         asyncio.create_task(manager.warmup_asr())
 
     return {
@@ -350,13 +415,13 @@ async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@app.post("/api/settings/keychain", dependencies=[Depends(verify_token)])
+@app.post("/api/settings/keychain", dependencies=[Depends(verify_mac_only)])
 async def save_keychain(req: KeychainReq) -> dict[str, Any]:
     saved = settings_store.keychain.set(req.provider, req.secret)
     return {"ok": True, "saved": saved, "provider": req.provider}
 
 
-@app.post("/api/settings/test-llm", dependencies=[Depends(verify_token)])
+@app.post("/api/settings/test-llm", dependencies=[Depends(verify_mac_only)])
 async def test_llm(req: TestLLMReq) -> dict[str, Any]:
     target = LLMTargetSettings(
         provider=req.provider,
@@ -369,12 +434,12 @@ async def test_llm(req: TestLLMReq) -> dict[str, Any]:
     )
 
 
-@app.post("/api/asr/warmup", dependencies=[Depends(verify_token)])
+@app.post("/api/asr/warmup", dependencies=[Depends(verify_mac_only)])
 async def warmup_asr() -> dict[str, Any]:
     return await manager.warmup_asr()
 
 
-@app.get("/api/session/next-suggestion", dependencies=[Depends(verify_token)])
+@app.get("/api/session/next-suggestion", dependencies=[Depends(verify_mac_only)])
 async def next_lesson_suggestion() -> dict[str, Any]:
     gd = detect_google_drive_archive_dir(settings_store.current.google_drive_dir)
     return {
@@ -383,24 +448,27 @@ async def next_lesson_suggestion() -> dict[str, Any]:
     }
 
 
-@app.post("/api/session/start", dependencies=[Depends(verify_token)])
+@app.post("/api/session/start", dependencies=[Depends(verify_mac_only)])
 async def start_session(req: StartSessionReq) -> dict[str, Any]:
-    meta = await manager.start_recording(
-        title=req.title,
-        lesson_num=req.lesson_num,
-        topic=req.topic,
-        simulate_wav=req.simulate_wav,
-        simulate_speed=req.simulate_speed,
-    )
+    try:
+        meta = await manager.start_recording(
+            title=req.title,
+            lesson_num=req.lesson_num,
+            topic=req.topic,
+            simulate_wav=req.simulate_wav,
+            simulate_speed=req.simulate_speed,
+        )
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
     return {"session": meta}
 
 
-@app.post("/api/session/stop", dependencies=[Depends(verify_token)])
+@app.post("/api/session/stop", dependencies=[Depends(verify_mac_only)])
 async def stop_session(req: StopSessionReq) -> dict[str, Any]:
     return await manager.stop_recording(generate_summary=req.generate_summary)
 
 
-@app.post("/api/session/demo", dependencies=[Depends(verify_token)])
+@app.post("/api/session/demo", dependencies=[Depends(verify_mac_only)])
 async def demo_session() -> dict[str, Any]:
     meta = await manager.create_demo_session()
     return {"session": meta}
@@ -536,7 +604,7 @@ async def get_board_snapshot(session_id: str, filename: str):
     return FileResponse(str(path))
 
 
-@app.get("/api/sessions/{session_id}/audio/clip", dependencies=[Depends(verify_token)])
+@app.get("/api/sessions/{session_id}/audio/clip", dependencies=[Depends(verify_mac_only)])
 async def audio_clip(
     session_id: str,
     start_sec: float = Query(0.0, ge=0.0),
@@ -614,7 +682,7 @@ async def create_summary(session_id: str, req: SummaryReq) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(e))
 
 
-@app.patch("/api/sessions/{session_id}", dependencies=[Depends(verify_token)])
+@app.patch("/api/sessions/{session_id}", dependencies=[Depends(verify_mac_only)])
 async def rename_session(session_id: str, req: RenameSessionReq) -> dict[str, Any]:
     try:
         meta = manager.rename_session(
@@ -625,7 +693,7 @@ async def rename_session(session_id: str, req: RenameSessionReq) -> dict[str, An
         raise HTTPException(status_code=404, detail=str(e))
 
 
-@app.post("/api/sessions/{session_id}/archive-gdrive", dependencies=[Depends(verify_token)])
+@app.post("/api/sessions/{session_id}/archive-gdrive", dependencies=[Depends(verify_mac_only)])
 async def archive_session_gdrive(session_id: str, req: ArchiveGDriveReq) -> dict[str, Any]:
     try:
         return await manager.archive_session_to_gdrive(
@@ -637,7 +705,7 @@ async def archive_session_gdrive(session_id: str, req: ArchiveGDriveReq) -> dict
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/api/sessions/{session_id}/clear-local-audio", dependencies=[Depends(verify_token)])
+@app.post("/api/sessions/{session_id}/clear-local-audio", dependencies=[Depends(verify_mac_only)])
 async def clear_session_local_audio(session_id: str, req: ClearLocalAudioReq) -> dict[str, Any]:
     try:
         return manager.clear_session_local_audio(session_id, force=req.force)
@@ -647,7 +715,7 @@ async def clear_session_local_audio(session_id: str, req: ClearLocalAudioReq) ->
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/api/sessions/{session_id}/open-finder", dependencies=[Depends(verify_token)])
+@app.post("/api/sessions/{session_id}/open-finder", dependencies=[Depends(verify_mac_only)])
 async def open_in_finder(session_id: str, target: str = Query(default="local")) -> dict[str, Any]:
     meta = index_db.get_session(session_id)
     if not meta:
@@ -657,9 +725,12 @@ async def open_in_finder(session_id: str, target: str = Query(default="local")) 
     return {"ok": True, "path": path}
 
 
-@app.post("/api/shutdown", dependencies=[Depends(verify_token)])
+@app.post("/api/shutdown", dependencies=[Depends(verify_mac_only)])
 async def shutdown_endpoint() -> dict[str, Any]:
-    await manager.shutdown()
+    """The user is quitting: end the class, then let this process go."""
+    await manager.shutdown(end_class=True)
+    if PARENT_PID:
+        asyncio.get_running_loop().call_later(0.2, os.kill, os.getpid(), signal.SIGTERM)
     return {"ok": True}
 
 
@@ -668,26 +739,47 @@ async def websocket_endpoint(
     ws: WebSocket,
     token: Optional[str] = Query(default=None),
     last_seq: int = Query(default=0),
+    epoch: str = Query(default=""),
 ):
-    client_host = ws.client.host if ws.client else None
-    if not _is_loopback(client_host) and not lan_access_enabled:
-        await ws.close(code=4403)
+    role = client_role(ws.client.host if ws.client else None, token)
+    await ws.accept()  # a refusal before this reaches the page without its reason
+    if role is None:
+        await ws.close(code=4401 if lan_access_enabled else CLOSE_ACCESS_ENDED)
         return
-    if AUTH_TOKEN and (token or "").strip() != AUTH_TOKEN:
-        await ws.close(code=4401)
-        return
-    await ws.accept()
-    q = manager.subscribe()
-    try:
+    client = manager.subscribe(role)
+
+    async def send_events() -> None:
+        await ws.send_json({"type": "hello", "epoch": manager.epoch})
         await ws.send_json(manager.current_metrics_payload())
         await ws.send_json(manager.current_proofread_payload())
+        sent = 0
         if last_seq > 0:
-            for missed in manager.replay_events_since(last_seq):
-                await ws.send_json(missed)
+            missed = manager.replay_events_since(last_seq, epoch)
+            if missed is None:
+                await ws.send_json({"type": "resync"})
+            else:
+                for event in missed:
+                    await ws.send_json(event)
+                    sent = event["seq"]
         while True:
-            event = await q.get()
-            await ws.send_json(event)
-    except (WebSocketDisconnect, asyncio.CancelledError):
-        pass
+            event = await client.queue.get()
+            if event["seq"] > sent:
+                await ws.send_json(event)
+
+    async def watch_disconnect() -> None:
+        while (await ws.receive())["type"] != "websocket.disconnect":
+            pass
+
+    tasks = [asyncio.create_task(c) for c in (send_events(), watch_disconnect(), client.closed.wait())]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        manager.unsubscribe(q)
+        manager.unsubscribe(client)
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if client.closed.is_set():
+        try:
+            await asyncio.wait_for(ws.close(code=client.close_code), timeout=1.0)
+        except (RuntimeError, WebSocketDisconnect, asyncio.TimeoutError):
+            pass

@@ -8,7 +8,7 @@ import re
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import httpx
@@ -202,6 +202,28 @@ class ASRStepOutput:
     draft_end_sample: int
     engine_label: str
     elapsed_sec: float
+    # Everything before this sample is committed, silent, held in held_tail, or listed in lost_ranges
+    open_start_sample: int = 0
+    # A recognized half sentence, waiting to be joined with the next window
+    held_tail: Optional[tuple[int, int, str]] = None
+    # Audio whose text could not be recovered; the caller must record it as a gap
+    lost_ranges: list[tuple[int, int]] = field(default_factory=list)
+
+
+class ASRStepError(RuntimeError):
+    """A failed step. Carries what is needed to lose nothing: finished text, and where unfinished audio starts."""
+
+    def __init__(
+        self,
+        message: str,
+        salvaged: list[tuple[int, int, str]],
+        lost_ranges: list[tuple[int, int]],
+        open_start_sample: int,
+    ) -> None:
+        super().__init__(message)
+        self.salvaged = salvaged
+        self.lost_ranges = lost_ranges
+        self.open_start_sample = open_start_sample
 
 
 def pcm_float32_to_wav_bytes(audio_f32: np.ndarray, sample_rate: int = 16000) -> bytes:
@@ -235,6 +257,9 @@ class LocalQwen3ASREngine:
         self._commits_since_cache_clear: int = 0
         # Carry incomplete tail fragment across forced window boundaries to avoid splitting words like 正|因为
         self._pending_tail: Optional[tuple[int, int, str]] = None
+        # Results of a window that had to be finished early because the model was switched
+        self._carried_texts: list[tuple[int, int, str]] = []
+        self._carried_losses: list[tuple[int, int]] = []
         self.state: str = "idle"  # idle | loading | ready | error
         self.last_error: str = ""
 
@@ -323,6 +348,7 @@ class LocalQwen3ASREngine:
             self.state = "ready"
             return {"ok": True, "model": model_id, "elapsed_sec": 0.0}
 
+        self._finish_window_before_switch()
         self.state = "loading"
         self.last_error = ""
         prev_offline = os.environ.get("HF_HUB_OFFLINE")
@@ -367,6 +393,33 @@ class LocalQwen3ASREngine:
             else:
                 os.environ["HF_HUB_OFFLINE"] = prev_offline
 
+    def _window_is_open(self) -> bool:
+        return self._stream_state is not None and self._speech_active
+
+    def _finish_window_before_switch(self) -> None:
+        """The new model cannot continue the old window, so finish it with the old model first."""
+        if not self._window_is_open() and self._pending_tail is None:
+            return
+        try:
+            self._carried_texts.extend(self._flush_window(ASRSettings()))
+        except ASRStepError as e:
+            self._carried_texts.extend(e.salvaged)
+            self._carried_losses.extend([*e.lost_ranges, (e.open_start_sample, self._window_end_sample)])
+
+    def _drain_carried(self, out: ASRStepOutput) -> ASRStepOutput:
+        out.committed_texts = self._carried_texts + out.committed_texts
+        out.lost_ranges = self._carried_losses + out.lost_ranges
+        self._carried_texts, self._carried_losses = [], []
+        return out
+
+    def _fail(self, error: Exception, tail: Optional[tuple[int, int, str]], open_start: int) -> ASRStepError:
+        self.reset_stream()
+        texts, losses = self._carried_texts, self._carried_losses
+        self._carried_texts, self._carried_losses = [], []
+        return ASRStepError(
+            str(error) or type(error).__name__, texts + ([tail] if tail else []), losses, open_start
+        )
+
     async def warmup(self, model_id: str) -> dict[str, Any]:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, self._load_sync, model_id)
@@ -399,13 +452,34 @@ class LocalQwen3ASREngine:
         end_sample: int,
         cfg: ASRSettings,
     ) -> ASRStepOutput:
-        t0 = time.time()
         model_id = cfg.local_model or "Qwen/Qwen3-ASR-1.7B"
+        load_error = ""
         if self._session is None or self._loaded_model_id != model_id:
             res = self._load_sync(model_id)
             if not res.get("ok"):
-                raise RuntimeError(res.get("error") or "Local ASR model load failed")
+                load_error = res.get("error") or "Local ASR model load failed"
 
+        tail = self._pending_tail
+        open_start = self._window_start_sample if self._window_is_open() else start_sample
+        try:
+            if load_error:
+                raise RuntimeError(load_error)
+            out = self._decode_step(audio_f32, start_sample, end_sample, cfg, model_id)
+        except Exception as e:
+            raise self._fail(e, tail, open_start) from e
+        out.open_start_sample = self._window_start_sample if self._window_is_open() else end_sample
+        out.held_tail = self._pending_tail
+        return self._drain_carried(out)
+
+    def _decode_step(
+        self,
+        audio_f32: np.ndarray,
+        start_sample: int,
+        end_sample: int,
+        cfg: ASRSettings,
+        model_id: str,
+    ) -> ASRStepOutput:
+        t0 = time.time()
         vad_thresh = max(0.0005, float(cfg.vad_rms_threshold or 0.008))
         is_speech, tail_is_quiet = has_speech_activity(audio_f32, vad_thresh, self._sample_rate)
         committed: list[tuple[int, int, str]] = []
@@ -450,17 +524,20 @@ class LocalQwen3ASREngine:
         if len(cur_committed) > self._last_committed_len:
             delta_committed = cur_committed[self._last_committed_len :].strip()
             self._last_committed_len = len(cur_committed)
+            # The library cuts at a pause and carries the audio after it into the new window
+            live = len(getattr(self._stream_state, "audio_accum", ())) + len(getattr(self._stream_state, "buffer", ()))
+            new_start = max(self._window_start_sample, end_sample - live)
             if delta_committed:
                 committed.extend(
                     self._emit_clean_sentences(
                         delta_committed,
                         self._window_start_sample,
-                        end_sample,
+                        new_start,
                         cfg,
                         is_forced_cut=True,
                     )
                 )
-                self._window_start_sample = end_sample
+            self._window_start_sample = new_start
 
         win_dur_sec = (self._window_end_sample - self._window_start_sample) / float(self._sample_rate)
         silence_sec = self._silence_samples / float(self._sample_rate)
@@ -531,44 +608,41 @@ class LocalQwen3ASREngine:
             elapsed_sec=time.time() - t0,
         )
 
+    def _flush_window(self, cfg: ASRSettings) -> list[tuple[int, int, str]]:
+        tail, open_start = self._pending_tail, self._window_start_sample
+        committed: list[tuple[int, int, str]] = []
+        try:
+            if self._session is not None and self._window_is_open():
+                final_state = self._session.finish_streaming(self._stream_state)
+                full_text = (getattr(final_state, "text", "") or "").strip()
+                committed = self._emit_clean_sentences(
+                    full_text[self._last_committed_len :].strip(),
+                    self._window_start_sample,
+                    self._window_end_sample,
+                    cfg,
+                    flush_all=True,
+                )
+            elif tail is not None:
+                committed = [tail]
+        except Exception as e:
+            raise self._fail(e, tail, open_start) from e
+        self.reset_stream()
+        return committed
+
     def _flush_sync(self, cfg: ASRSettings) -> ASRStepOutput:
         t0 = time.time()
         model_id = self._loaded_model_id or cfg.local_model
-        label = "本地 Qwen3 0.6B" if "0.6B" in model_id else "本地 Qwen3 1.7B"
-        committed: list[tuple[int, int, str]] = []
-        if self._session is not None and self._stream_state is not None and self._speech_active:
-            try:
-                final_state = self._session.finish_streaming(self._stream_state)
-                full_text = (getattr(final_state, "text", "") or "").strip()
-                tail_text = (
-                    full_text[self._last_committed_len :].strip()
-                    if self._last_committed_len <= len(full_text)
-                    else full_text
-                )
-                committed.extend(
-                    self._emit_clean_sentences(
-                        tail_text,
-                        self._window_start_sample,
-                        self._window_end_sample,
-                        cfg,
-                        flush_all=True,
-                    )
-                )
-            finally:
-                self._stream_state = None
-                self._speech_active = False
-                self._silence_samples = 0
-        elif self._pending_tail is not None:
-            p0, p1, p_txt = self._pending_tail
-            self._pending_tail = None
-            committed.append((p0, p1, p_txt))
-        return ASRStepOutput(
-            committed_texts=committed,
-            draft_text="",
-            draft_start_sample=self._window_end_sample,
-            draft_end_sample=self._window_end_sample,
-            engine_label=label,
-            elapsed_sec=time.time() - t0,
+        committed = self._flush_window(cfg)
+        return self._drain_carried(
+            ASRStepOutput(
+                committed_texts=committed,
+                draft_text="",
+                draft_start_sample=self._window_end_sample,
+                draft_end_sample=self._window_end_sample,
+                engine_label="本地 Qwen3 0.6B" if "0.6B" in model_id else "本地 Qwen3 1.7B",
+                elapsed_sec=time.time() - t0,
+                open_start_sample=self._window_end_sample,
+            )
         )
 
     def _offline_sync(self, audio_f32: np.ndarray, cfg: ASRSettings) -> str:
@@ -577,12 +651,16 @@ class LocalQwen3ASREngine:
             res = self._load_sync(model_id)
             if not res.get("ok"):
                 raise RuntimeError(res.get("error") or "Local ASR model load failed")
+        if not has_speech_activity(audio_f32, max(0.0005, float(cfg.vad_rms_threshold or 0.008)), self._sample_rate)[0]:
+            return ""
+        context = self._build_context(cfg)
         result = self._session.transcribe(
             (audio_f32, self._sample_rate),
-            context=self._build_context(cfg),
+            context=context,
             language=self._resolve_language(cfg),
         )
-        return (getattr(result, "text", "") or "").strip()
+        text = (getattr(result, "text", "") or "").strip()
+        return "" if is_prompt_leak(text, context) else text
 
     async def step(
         self, audio_f32: np.ndarray, start_sample: int, end_sample: int, cfg: ASRSettings
@@ -601,9 +679,20 @@ class LocalQwen3ASREngine:
         return await loop.run_in_executor(self._executor, self._offline_sync, audio_f32, cfg)
 
     def reset_stream(self) -> None:
+        """Forget the open window. Callers must first commit its text or record its audio as a gap."""
         self._stream_state = None
         self._speech_active = False
         self._silence_samples = 0
+        self._pending_tail = None
+
+    async def begin_session(self) -> None:
+        """Start clean, after any work still queued for the previous class."""
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self._executor, self._begin_session_sync)
+
+    def _begin_session_sync(self) -> None:
+        self.reset_stream()
+        self._carried_texts, self._carried_losses = [], []
 
 
 class CloudChunkedASREngine:

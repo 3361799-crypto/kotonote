@@ -3,17 +3,24 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import logging
 import shutil
-import signal
 import subprocess
 import time
+import uuid
 from collections import deque
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
 
-from .asr_engine import CloudChunkedASREngine, LocalQwen3ASREngine, extract_handout_terms
+from .asr_engine import (
+    ASRStepError,
+    CloudChunkedASREngine,
+    LocalQwen3ASREngine,
+    extract_handout_terms,
+)
 from .audio_store import AudioStore
-from .config import SettingsStore, detect_google_drive_archive_dir
+from .config import ASRSettings, SettingsStore, detect_google_drive_archive_dir
 from .furigana import FuriganaAnnotator
 from .llm_engine import (
     LLMEngine,
@@ -21,6 +28,7 @@ from .llm_engine import (
     build_followup_user_prompt,
     build_lookup_user_prompt,
 )
+from .recorder_supervisor import RecorderSupervisor, running_recorder_pid
 from .storage import (
     SessionIndexDB,
     SessionStorage,
@@ -28,6 +36,29 @@ from .storage import (
     build_lesson_title,
     format_ts,
 )
+
+log = logging.getLogger("kotonote.session")
+
+SAMPLE_RATE = 16000
+RESUME_WITHIN_SEC = 15 * 60  # after a crash, continue the class only if it was clearly still going on
+QUIT_FLUSH_SEC = 6.0
+CLOSE_OVERFLOW = 4409
+CLOSE_ACCESS_ENDED = 4403
+
+
+@dataclass(eq=False)
+class WSClient:
+    """One open page. `closed` ends its socket even when the peer has stopped reading."""
+
+    role: str = "mac"
+    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=200))
+    closed: asyncio.Event = field(default_factory=asyncio.Event)
+    close_code: int = 1000
+
+    def close(self, code: int) -> None:
+        if not self.closed.is_set():
+            self.close_code = code
+            self.closed.set()
 
 
 class SessionManager:
@@ -51,9 +82,21 @@ class SessionManager:
         self.cloud_asr = CloudChunkedASREngine(settings_store.keychain)
         self.llm = LLMEngine(settings_store.keychain)
 
-        self._ws_clients: set[asyncio.Queue] = set()
+        self.recorder = RecorderSupervisor(
+            self.recorder_bin,
+            settings_store.support_dir / "runtime",
+            on_event=self._on_recorder_event,
+            on_alert=self._on_recorder_alert,
+        )
+        # Start, stop and crash recovery must never overlap
+        self._lifecycle = asyncio.Lock()
+        self._finalized_session_id: Optional[str] = None
+
+        self.epoch: str = uuid.uuid4().hex  # tells pages that event numbers restarted
+        self._ws_clients: set[WSClient] = set()
         self._event_seq: int = 0
-        self._event_ring: deque[dict[str, Any]] = deque(maxlen=400)
+        self._event_ring: deque[dict[str, Any]] = deque()
+        self._ring_evicted_seq: int = 0
         self._active_session_id: Optional[str] = None
         self._active_storage: Optional[SessionStorage] = None
         self._active_audio: Optional[AudioStore] = None
@@ -71,13 +114,9 @@ class SessionManager:
         self._refine_pending: int = 0
         self._refine_fail_streak: int = 0
         self._refine_circuit_until: float = 0.0
-        self._last_watchdog_samples: int = -1
-        self._last_watchdog_ts: float = 0.0
-        self._stall_alert_sent: bool = False
-        self._recorder_proc: Optional[asyncio.subprocess.Process] = None
-        self._recorder_reader_task: Optional[asyncio.Task] = None
         self._asr_loop_task: Optional[asyncio.Task] = None
         self._metrics_task: Optional[asyncio.Task] = None
+        self._recovery_task: Optional[asyncio.Task] = None
 
         self._processed_sample: int = 0
         self._last_recorder_event: dict[str, Any] = {}
@@ -87,37 +126,59 @@ class SessionManager:
         self._low_rms_since: Optional[float] = None
         self._last_disk_alert_ts: float = 0.0
         self._asr_engine_label: str = "本地 Qwen3 1.7B"
-        self._cloud_fallback_active: bool = False
         self._stopping: bool = False
+        # Audio before this is committed or recorded as a gap, except for the half sentence in _held_tail
+        self._open_start_sample: int = 0
+        self._held_tail: Optional[tuple[int, int, str]] = None
+        # Results not yet on disk. A failed write is retried; recognized text is never thrown away
+        self._unsaved_texts: deque[tuple[int, int, str, str]] = deque()
+        self._unsaved_gaps: deque[tuple[int, int, str]] = deque()
+        self._model_override: str = ""  # automatic downgrade, for the current class only
+        self._last_loop_alert_ts: float = 0.0
+        self._gap_failures: dict[tuple[str, int], int] = {}
 
     # --- WebSocket PubSub ---
 
-    def subscribe(self) -> asyncio.Queue:
-        q: asyncio.Queue = asyncio.Queue(maxsize=200)
-        self._ws_clients.add(q)
-        return q
+    def subscribe(self, role: str = "mac") -> WSClient:
+        client = WSClient(role=role)
+        self._ws_clients.add(client)
+        return client
 
-    def unsubscribe(self, q: asyncio.Queue) -> None:
-        self._ws_clients.discard(q)
+    def unsubscribe(self, client: WSClient) -> None:
+        self._ws_clients.discard(client)
 
-    async def broadcast(self, event: dict[str, Any]) -> None:
+    def close_clients(self, code: int, role: Optional[str] = None) -> None:
+        for client in list(self._ws_clients):
+            if role is None or client.role == role:
+                client.close(code)
+                self._ws_clients.discard(client)
+
+    async def broadcast(self, event: dict[str, Any], *, transient: bool = False) -> None:
+        """Transient events are superseded by a later one, so they are not kept for replay."""
         self._event_seq += 1
         ev = {**event, "seq": self._event_seq}
-        if ev.get("type") not in ("metrics", "draft"):
+        if not transient:
             self._event_ring.append(ev)
-        dead = []
-        for q in list(self._ws_clients):
+            while len(self._event_ring) > 400:
+                self._ring_evicted_seq = self._event_ring.popleft()["seq"]
+        for client in list(self._ws_clients):
             try:
-                q.put_nowait(ev)
+                client.queue.put_nowait(ev)
             except asyncio.QueueFull:
-                dead.append(q)
-        for q in dead:
-            self._ws_clients.discard(q)
+                # Closing makes the page reconnect and catch up; just dropping it would freeze it silently
+                log.warning("closing a %s page that stopped reading", client.role)
+                client.close(CLOSE_OVERFLOW)
+                self._ws_clients.discard(client)
 
-    def replay_events_since(self, last_seq: int) -> list[dict[str, Any]]:
-        if last_seq <= 0:
-            return []
-        return [ev for ev in self._event_ring if int(ev.get("seq", 0)) > last_seq]
+    async def alert(self, message: str, *, critical: bool = False) -> None:
+        log.log(logging.ERROR if critical else logging.WARNING, "alert: %s", message)
+        await self.broadcast({"type": "alert", "message": message, "critical": critical})
+
+    def replay_events_since(self, last_seq: int, epoch: str) -> Optional[list[dict[str, Any]]]:
+        """Missed events, or None when they are no longer complete and the page must reload its session."""
+        if epoch != self.epoch or last_seq < self._ring_evicted_seq or last_seq > self._event_seq:
+            return None
+        return [ev for ev in self._event_ring if ev["seq"] > last_seq]
 
     def annotate_text_offline(self, storage: Optional[SessionStorage], text: str) -> str:
         if not self.settings_store.current.asr.enable_furigana:
@@ -174,9 +235,9 @@ class SessionManager:
             self._asr_engine_label = (
                 "本地 Qwen3 0.6B" if "0.6B" in cfg.local_model else "本地 Qwen3 1.7B"
             )
-            await self.broadcast(self.current_metrics_payload())
+            await self.broadcast(self.current_metrics_payload(), transient=True)
             res = await self.local_asr.warmup(cfg.local_model)
-            await self.broadcast(self.current_metrics_payload())
+            await self.broadcast(self.current_metrics_payload(), transient=True)
             return res
         ok, msg = await self.cloud_asr.check_available(cfg)
         return {"ok": ok, "model": cfg.provider, "elapsed_sec": 0.0, "error": "" if ok else msg}
@@ -186,6 +247,8 @@ class SessionManager:
             self._metrics_task = asyncio.create_task(self._metrics_loop())
         if self._proofread_task is None or self._proofread_task.done():
             self._proofread_task = asyncio.create_task(self._proofread_worker_loop())
+        if self._recovery_task is None or self._recovery_task.done():
+            self._recovery_task = asyncio.create_task(self._recover_after_restart())
         # Pre-warm local Qwen3-ASR in background at startup
         if self.settings_store.current.asr.provider == "local_qwen3":
             asyncio.create_task(self.warmup_asr())
@@ -198,7 +261,8 @@ class SessionManager:
 
     @property
     def is_recording(self) -> bool:
-        return self._recorder_proc is not None and self._recorder_proc.returncode is None
+        """The user wants to record. During an outage this stays true while the recorder is restarted."""
+        return self.recorder.wanted
 
     def open_storage(self, session_id: str) -> tuple[dict[str, Any], SessionStorage, AudioStore]:
         meta = self.index_db.get_session(session_id)
@@ -216,23 +280,60 @@ class SessionManager:
         simulate_wav: Optional[str] = None,
         simulate_speed: float = 1.0,
     ) -> dict[str, Any]:
-        if self.is_recording:
-            return self.index_db.get_session(self._active_session_id)  # type: ignore
+        async with self._lifecycle:
+            if self.is_recording:
+                return self.index_db.get_session(self._active_session_id)  # type: ignore
 
-        meta = self.index_db.create_session(title=title, lesson_num=lesson_num, topic=topic)
+            meta = self.index_db.create_session(title=title, lesson_num=lesson_num, topic=topic)
+            sdir = Path(meta["dir_path"])
+            self._activate_session(meta, start_sample=0)
+            assert self._active_storage is not None
+
+            # Carry over any pre-loaded handout imported before pressing Start Class
+            if self._staged_handout_text or self._staged_handout_terms:
+                self._active_storage.save_handout(self._staged_handout_text, self._staged_handout_terms)
+                self._apply_handout_to_asr(self._staged_handout_text, self._staged_handout_terms)
+            else:
+                self._apply_handout_to_asr("", [])
+            self._check_disk_space_warning(sdir)
+
+            args = ["--segment-seconds", "600", "--sample-rate", str(SAMPLE_RATE)]
+            dev_uid = self.settings_store.current.asr.device_uid
+            if simulate_wav:
+                args += ["--simulate-wav", simulate_wav, "--speed", str(simulate_speed)]
+            elif dev_uid:
+                args += ["--device-uid", dev_uid]
+            try:
+                await self.recorder.start(meta["id"], sdir, args, simulated=bool(simulate_wav))
+            except OSError as e:
+                self.index_db.update_meta(meta["id"], status="error")
+                self._active_session_id = self._active_storage = self._active_audio = None
+                raise RuntimeError(f"录音程序无法启动：{e}") from e
+            self._asr_loop_task = asyncio.create_task(self._asr_processing_loop())
+        await self.broadcast({"type": "session_started", "session": meta})
+        await self.broadcast(self.current_metrics_payload(), transient=True)
+        return meta
+
+    def _activate_session(
+        self, meta: dict[str, Any], *, start_sample: int, held_tail: Optional[tuple[int, int, str]] = None
+    ) -> None:
         sdir = Path(meta["dir_path"])
         self._active_session_id = meta["id"]
         self._active_storage = SessionStorage(sdir)
         self._active_audio = AudioStore(sdir)
-        self._processed_sample = 0
+        self._finalized_session_id = None
+        self._processed_sample = self._open_start_sample = start_sample
+        self._held_tail = None
+        self._unsaved_texts.clear()
+        self._unsaved_gaps.clear()
+        if held_tail:
+            self._queue_results([held_tail], self._asr_engine_label, [], "")
+        self._last_recorder_event = {}
         self._consecutive_asr_failures = 0
         self._lag_over_limit_count = 0
-        self._cloud_fallback_active = False
+        self._model_override = ""
         self._low_rms_since = None
         self._silence_alert_sent = False
-        self._last_watchdog_samples = 0
-        self._last_watchdog_ts = time.time()
-        self._stall_alert_sent = False
         self._refine_fail_streak = 0
         self._refine_circuit_until = 0.0
         self._proofread_skip_agy = False
@@ -241,94 +342,162 @@ class SessionManager:
         self._proofread_queue = []
         self._proofread_in_flight_ids.clear()
         self._stopping = False
-        self.local_asr.reset_stream()
 
-        # Carry over any pre-loaded handout imported before pressing Start Class
-        if self._staged_handout_text or self._staged_handout_terms:
-            self._active_storage.save_handout(self._staged_handout_text, self._staged_handout_terms)
-            self._apply_handout_to_asr(self._staged_handout_text, self._staged_handout_terms)
-        else:
-            self._apply_handout_to_asr("", [])
-
-        # Check disk space before starting
-        self._check_disk_space_warning(sdir)
-
-        cmd = [
-            str(self.recorder_bin),
-            "--session-dir",
-            str(sdir),
-            "--segment-seconds",
-            "600",
-            "--sample-rate",
-            "16000",
-        ]
-        dev_uid = self.settings_store.current.asr.device_uid
-        if dev_uid and not simulate_wav:
-            cmd.extend(["--device-uid", dev_uid])
-        if simulate_wav:
-            cmd.extend(["--simulate-wav", simulate_wav, "--speed", str(simulate_speed)])
-
-        # Spawn recorder in its own process group so UI refresh / ASR crash never kills capture
-        self._recorder_proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        self._recorder_reader_task = asyncio.create_task(self._read_recorder_stdout())
-        self._asr_loop_task = asyncio.create_task(self._asr_processing_loop())
-        await self.broadcast({"type": "session_started", "session": meta})
-        await self.broadcast(self.current_metrics_payload())
-        return meta
-
-    async def stop_recording(self, generate_summary: bool = False) -> dict[str, Any]:
-        self._stopping = True
+    async def stop_recording(self, generate_summary: bool = False, *, quitting: bool = False) -> dict[str, Any]:
+        """Quitting saves what is needed to finish the transcript at the next launch instead of waiting for it."""
         sid = self._active_session_id
-        if self._recorder_proc and self._recorder_proc.returncode is None:
-            try:
-                self._recorder_proc.send_signal(signal.SIGTERM)
-                await asyncio.wait_for(self._recorder_proc.wait(), timeout=5.0)
-            except Exception:
+        async with self._lifecycle:
+            storage, audio = self._active_storage, self._active_audio
+            finish = bool(sid and storage and audio) and sid not in (None, self._finalized_session_id)
+            if finish and sid == self._active_session_id:
+                assert sid and storage and audio
+                self._stopping = True
+                await self.recorder.stop()
                 try:
-                    self._recorder_proc.kill()
-                except Exception:
-                    pass
-        self._recorder_proc = None
+                    await self._finish_transcription(sid, storage, audio, timeout=QUIT_FLUSH_SEC if quitting else 25.0)
+                    if not quitting:
+                        await self._backfill_pending_gaps(sid, storage, audio)
+                except Exception as e:
+                    log.exception("could not finish the transcript")
+                    await self.alert(f"录音已保存，但字幕收尾失败：{e}", critical=True)
+                self.index_db.update_meta(
+                    sid,
+                    status="completed",
+                    duration_sec=audio.total_samples() / float(audio.sample_rate()),
+                    segment_count=storage.get_segment_count(),
+                    lookup_count=len(storage.list_lookups()),
+                )
+                self._finalized_session_id = sid
 
-        if self._asr_loop_task and not self._asr_loop_task.done():
-            try:
-                await asyncio.wait_for(self._asr_loop_task, timeout=25.0)
-            except asyncio.TimeoutError:
-                self._asr_loop_task.cancel()
+        await self.broadcast(self.current_metrics_payload(), transient=True)
+        if quitting or not sid or not storage:
+            return {"session_id": sid, "summary": None}
 
-        # Backfill any pending gaps before summarizing
-        if sid and self._active_storage and self._active_audio:
-            await self._backfill_pending_gaps(sid, self._active_storage, self._active_audio)
-            # Wait up to 28s for final real-time proofread batch to settle before summary
-            if self.settings_store.current.asr.enable_realtime_proofread:
-                deadline = time.time() + 28.0
-                while time.time() < deadline:
-                    has_pending = any(qsid == sid for qsid, _, _ in self._proofread_queue)
-                    if not has_pending and not self._proofread_in_flight_ids:
-                        break
-                    await asyncio.sleep(0.35)
-            dur = self._active_audio.total_samples() / float(self._active_audio.sample_rate())
-            self.index_db.update_meta(
-                sid,
-                status="completed",
-                duration_sec=dur,
-                segment_count=self._active_storage.get_segment_count(),
-                lookup_count=len(self._active_storage.list_lookups()),
-            )
-
-        await self.broadcast(self.current_metrics_payload())
-        if sid:
-            await self.broadcast(self.current_proofread_payload(sid))
+        # Wait up to 28s for the final real-time proofread batch to settle before the summary
+        if finish and self.settings_store.current.asr.enable_realtime_proofread:
+            deadline = time.time() + 28.0
+            while time.time() < deadline:
+                has_pending = any(qsid == sid for qsid, _, _ in self._proofread_queue)
+                if not has_pending and not self._proofread_in_flight_ids:
+                    break
+                await asyncio.sleep(0.35)
+        await self.broadcast(self.current_proofread_payload(sid), transient=True)
 
         summary_obj = None
-        if generate_summary and sid:
-            summary_obj = await self.start_summary(sid, kind="final")
+        if generate_summary:
+            # A second click must not start a second summary
+            latest = next((x for x in storage.list_summaries() if x.get("kind") == "final"), None)
+            if not finish and latest and latest.get("status") in ("running", "done"):
+                summary_obj = latest
+            else:
+                summary_obj = await self.start_summary(sid, kind="final")
         return {"session_id": sid, "summary": summary_obj}
+
+    async def _finish_transcription(
+        self, sid: str, storage: SessionStorage, audio: AudioStore, *, timeout: float
+    ) -> None:
+        """Let the live loop finish. Whatever it cannot finish in time becomes a gap, never a silent loss."""
+        task, self._asr_loop_task = self._asr_loop_task, None
+        if task and not task.done():
+            done, _ = await asyncio.wait({task}, timeout=timeout)
+            if not done:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        if self._held_tail:
+            self._queue_results([self._held_tail], self._asr_engine_label, [], "")
+            self._held_tail = None
+        await self._save_results(sid, storage)
+        self._add_gap(storage, self._open_start_sample, audio.total_samples(), "课程结束时尚未转写")
+        self._processed_sample = self._open_start_sample = audio.total_samples()
+        self._save_resume_point(storage)
+
+    # --- Crash Recovery ---
+
+    async def _recover_after_restart(self) -> None:
+        """Continue a class interrupted by a crash, and close or finish older ones."""
+        try:
+            async with self._lifecycle:
+                if self.is_recording:
+                    return
+                wish = self.recorder.load_wish()
+                if wish and not await self._resume_class(wish):
+                    self.recorder.forget_wish()
+                for meta in self.index_db.list_sessions(limit=50):
+                    if meta["status"] == "recording" and meta["id"] != self._active_session_id:
+                        self._close_interrupted(meta)
+            await self._backfill_older_sessions()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("recovery after restart failed")
+
+    async def _resume_class(self, wish: dict[str, Any]) -> bool:
+        meta = self.index_db.get_session(wish["session_id"])
+        if not meta or not Path(meta["dir_path"]).is_dir():
+            return False
+        audio = AudioStore(Path(meta["dir_path"]))
+        last_saved = float((audio.read_manifest() or {}).get("last_saved_ts") or wish.get("started_ts") or 0)
+        still_capturing = running_recorder_pid(Path(meta["dir_path"])) is not None
+        if not still_capturing and (wish.get("simulated") or time.time() - last_saved > RESUME_WITHIN_SEC):
+            return False
+
+        storage = SessionStorage(Path(meta["dir_path"]))
+        start, tail = storage.get_resume_point()
+        self._activate_session(meta, start_sample=start, held_tail=tail)
+        handout = storage.get_handout()
+        self._apply_handout_to_asr(handout["text"], handout["terms"])
+        adopted = await self.recorder.resume(wish)
+        self.index_db.update_meta(meta["id"], status="recording")
+        self._asr_loop_task = asyncio.create_task(self._asr_processing_loop())
+        await self.broadcast({"type": "session_started", "session": meta})
+        await self.alert(
+            "后台服务刚刚重启，录音一直在继续，字幕正在补齐。"
+            if adopted
+            else f"上次录课意外中断，已在原课程继续录音（中断约 {max(1, round(time.time() - last_saved))} 秒）。"
+        )
+        return True
+
+    def _close_interrupted(self, meta: dict[str, Any]) -> None:
+        sdir = Path(meta["dir_path"])
+        if not (sdir / "session.db").exists() or running_recorder_pid(sdir) is not None:
+            return
+        storage, audio = SessionStorage(sdir), AudioStore(sdir)
+        total = audio.total_samples()
+        start, tail = storage.get_resume_point()
+        if tail:
+            s0, s1, text = tail
+            storage.add_segment(
+                start_sample=s0, end_sample=s1, start_sec=s0 / SAMPLE_RATE, end_sec=s1 / SAMPLE_RATE,
+                text=text, ruby_text=self.annotate_text_offline(storage, text), engine="recovered",
+            )
+        if start == 0:  # written before resume points existed
+            start = max((int(x["end_sample"]) for x in storage.get_segments() if not x.get("image_relpath")), default=0)
+        self._add_gap(storage, start, total, "上次录课意外中断")
+        storage.set_draft(
+            text="", start_sample=total, end_sample=total, start_sec=total / SAMPLE_RATE,
+            end_sec=total / SAMPLE_RATE, processed_sample=total,
+        )
+        self.index_db.update_meta(
+            meta["id"],
+            status="completed",
+            duration_sec=total / float(SAMPLE_RATE),
+            segment_count=storage.get_segment_count(),
+        )
+        log.info("closed interrupted session %s", meta["id"])
+
+    async def _backfill_older_sessions(self) -> None:
+        for meta in self.index_db.list_sessions(limit=10):
+            sdir = Path(meta["dir_path"])
+            if meta["status"] != "completed" or not (sdir / "session.db").exists():
+                continue
+            storage, audio = SessionStorage(sdir), AudioStore(sdir)
+            while storage.list_gaps(only_pending=True) and audio.total_samples() > 0:
+                if self.is_recording or self._lifecycle.locked():
+                    await asyncio.sleep(5.0)  # the live class always comes first
+                    continue
+                if not await self._backfill_one_slice(meta["id"], storage, audio):
+                    await asyncio.sleep(1.0)
+            self.index_db.update_meta(meta["id"], segment_count=storage.get_segment_count())
 
     def suggest_next_lesson(self) -> dict[str, Any]:
         return self.index_db.suggest_next_lesson(self._staged_handout_text)
@@ -493,51 +662,70 @@ class SessionManager:
         )
         return self.index_db.get_session(meta["id"])  # type: ignore
 
-    # --- Recorder Stdout Telemetry ---
+    # --- Recorder Telemetry ---
 
-    async def _read_recorder_stdout(self) -> None:
-        proc = self._recorder_proc
-        if not proc or not proc.stdout:
-            return
-        try:
-            while True:
-                raw = await proc.stdout.readline()
-                if not raw:
-                    break
-                line = raw.decode("utf-8", errors="ignore").strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except Exception:
-                    continue
-                ev_type = ev.get("type")
-                if ev_type == "progress":
-                    self._last_recorder_event = ev
-                    rms = float(ev.get("rms", 0.0))
-                    now = time.time()
-                    if rms < 0.0008:
-                        if self._low_rms_since is None:
-                            self._low_rms_since = now
-                        elif (now - self._low_rms_since) >= 18.0 and not self._silence_alert_sent:
-                            self._silence_alert_sent = True
-                            await self.broadcast(
-                                {
-                                    "type": "alert",
-                                    "message": "麦克风音量持续接近零，请检查系统麦克风权限或是否选对了输入设备。",
-                                }
-                            )
-                    else:
-                        self._low_rms_since = None
-                        self._silence_alert_sent = False
-                elif ev_type == "error":
-                    await self.broadcast(
-                        {"type": "alert", "message": f"录音异常：{ev.get('message', '')}"}
-                    )
-        except asyncio.CancelledError:
-            pass
+    async def _on_recorder_event(self, ev: dict[str, Any]) -> None:
+        kind = ev.get("type")
+        if kind == "progress":
+            self._last_recorder_event = {**ev, "received_ts": time.time()}
+            await self._check_level(float(ev.get("rms", 0.0)))
+        elif kind == "error":
+            await self.alert(f"录音异常：{ev.get('message', '')}", critical=True)
+        elif kind == "warn" and ev.get("code") == "mic_fallback":
+            await self.alert("所选麦克风已断开，已改用 Mac 内置麦克风继续录音；重新连接后会自动切回。", critical=True)
+        elif kind == "awaiting_permission":
+            await self.alert("请在系统弹窗中允许 KotoNote 使用麦克风，允许后才会开始录音。", critical=True)
+
+    async def _on_recorder_alert(self, message: str, critical: bool) -> None:
+        await self.alert(message, critical=critical)
+
+    def _telemetry(self) -> dict[str, Any]:
+        """Live events when connected to the recorder; the file it keeps on disk after adopting one."""
+        ev = self._last_recorder_event
+        if self.is_recording and time.time() - float(ev.get("received_ts") or 0) > 1.0:
+            return self.recorder.manifest or ev
+        return ev or self.recorder.manifest
+
+    async def _check_level(self, rms: float) -> None:
+        now = time.time()
+        if rms >= 0.0008:
+            self._low_rms_since = None
+            self._silence_alert_sent = False
+        elif self._low_rms_since is None:
+            self._low_rms_since = now
+        elif now - self._low_rms_since >= 18.0 and not self._silence_alert_sent:
+            self._silence_alert_sent = True
+            await self.alert("麦克风音量持续接近零，请检查系统麦克风权限或是否选对了输入设备。", critical=True)
 
     # --- Streaming ASR Worker Loop ---
+
+    def _asr_config(self) -> ASRSettings:
+        cfg = self.settings_store.current.asr
+        return replace(cfg, local_model=self._model_override) if self._model_override else cfg
+
+    def clear_model_override(self) -> None:
+        """The user picked a model, which outranks an automatic downgrade."""
+        self._model_override = ""
+        self._lag_over_limit_count = 0
+        self._consecutive_asr_failures = 0
+
+    def _add_gap(self, storage: SessionStorage, start: int, end: int, reason: str) -> None:
+        if end - start >= SAMPLE_RATE // 4:
+            storage.add_gap(start, end, start / SAMPLE_RATE, end / SAMPLE_RATE, reason)
+
+    def _save_resume_point(self, storage: SessionStorage, text: str = "", start: Optional[int] = None) -> None:
+        end = self._processed_sample
+        begin = end if start is None else start
+        storage.set_draft(
+            text=text,
+            start_sample=begin,
+            end_sample=end,
+            start_sec=begin / SAMPLE_RATE,
+            end_sec=end / SAMPLE_RATE,
+            processed_sample=end,
+            resume_sample=self._open_start_sample,
+            held_tail=self._held_tail,
+        )
 
     async def _asr_processing_loop(self) -> None:
         sid = self._active_session_id
@@ -545,261 +733,214 @@ class SessionManager:
         audio = self._active_audio
         if not sid or not storage or not audio:
             return
+        await self.local_asr.begin_session()
+        while True:
+            try:
+                if await self._asr_loop_turn(sid, storage, audio):
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                # E.g. a full disk. Keep trying: the audio is safe and nothing has been marked as done
+                log.exception("transcription loop error")
+                if time.time() - self._last_loop_alert_ts > 30:
+                    self._last_loop_alert_ts = time.time()
+                    await self.alert(f"转写循环异常，正在重试（录音不受影响）：{e}", critical=True)
+                if self._stopping:
+                    return  # _finish_transcription records the rest as a gap
+                await asyncio.sleep(1.0)
 
-        sr = 16000
-        try:
-            while True:
-                cfg = self.settings_store.current.asr
-                chunk_samples = int(max(1.0, float(cfg.chunk_interval_sec or 2.0)) * sr)
-                avail = audio.total_samples()
-                pending = avail - self._processed_sample
+    async def _asr_loop_turn(self, sid: str, storage: SessionStorage, audio: AudioStore) -> bool:
+        """One round of live transcription. True once the recording has ended and everything is flushed."""
+        await self._save_results(sid, storage)
+        chunk = int(max(1.0, float(self._asr_config().chunk_interval_sec or 2.0)) * SAMPLE_RATE)
+        ending = self._stopping or not self.is_recording  # before reading the total, or the last words are missed
+        avail = audio.total_samples()
+        pending = avail - self._processed_sample
 
-                if pending < chunk_samples:
-                    if self._stopping or not self.is_recording:
-                        # Process final tail and flush
-                        if pending > int(0.25 * sr):
-                            tail_pcm = audio.read_float32_range(self._processed_sample, avail)
-                            await self._run_asr_step(sid, storage, tail_pcm, self._processed_sample, avail)
-                            self._processed_sample = avail
-                        await self._flush_active_asr(sid, storage)
-                        break
-                    await asyncio.sleep(0.25)
-                    continue
+        if pending < chunk:
+            if not ending:
+                await asyncio.sleep(0.25)
+                return False
+            if pending > int(0.25 * SAMPLE_RATE):
+                await self._run_asr_step(sid, storage, audio, avail)
+            await self._flush_active_asr(sid, storage)
+            return True
 
-                # If falling behind badly (> 35s), mark middle range as gap for later backfill and jump near live!
-                lag_sec = pending / float(sr)
-                if lag_sec > 35.0 and not self._stopping:
-                    jump_to = avail - chunk_samples
-                    storage.add_gap(
-                        self._processed_sample,
-                        jump_to,
-                        self._processed_sample / float(sr),
-                        jump_to / float(sr),
-                        reason="转写暂时落后，优先保实时字幕",
-                    )
-                    self._processed_sample = jump_to
-                    self.local_asr.reset_stream()
-                    await self.broadcast(
-                        {
-                            "type": "alert",
-                            "message": f"转写一度落后 {lag_sec:.0f}s，已优先恢复最新字幕，旧缺口已记入「待补转」。",
-                        }
-                    )
+        # If falling behind badly (> 35s), mark middle range as gap for later backfill and jump near live!
+        lag_sec = pending / float(SAMPLE_RATE)
+        if lag_sec > 35.0 and not self._stopping:
+            await self._flush_active_asr(sid, storage)
+            jump_to = avail - chunk
+            self._add_gap(storage, self._processed_sample, jump_to, "转写暂时落后，优先保实时字幕")
+            self._processed_sample = self._open_start_sample = jump_to
+            self._save_resume_point(storage)
+            await self.alert(f"转写一度落后 {lag_sec:.0f}s，已优先恢复最新字幕，旧缺口已记入「待补转」。")
 
-                end_s = min(avail, self._processed_sample + chunk_samples)
-                pcm = audio.read_float32_range(self._processed_sample, end_s)
-                if pcm.size == 0:
-                    await asyncio.sleep(0.2)
-                    continue
+        await self._run_asr_step(sid, storage, audio, min(avail, self._processed_sample + chunk))
 
-                await self._run_asr_step(sid, storage, pcm, self._processed_sample, end_s)
-                self._processed_sample = end_s
+        # Update session duration periodically
+        self.index_db.update_meta(
+            sid,
+            duration_sec=avail / float(SAMPLE_RATE),
+            segment_count=storage.get_segment_count(),
+        )
+        # If caught up and there is a pending backfill gap, gently backfill one small piece
+        if audio.total_samples() - self._processed_sample < chunk and not self._stopping:
+            await self._backfill_one_slice(sid, storage, audio, slice_sec=12)
+        return False
 
-                # Update session duration periodically
-                self.index_db.update_meta(
-                    sid,
-                    duration_sec=avail / float(sr),
-                    segment_count=storage.get_segment_count(),
-                )
+    async def _add_line(
+        self, sid: str, storage: SessionStorage, s0: int, s1: int, text: str, engine: str, status: str = "final"
+    ) -> dict[str, Any]:
+        seg = storage.add_segment(
+            start_sample=s0,
+            end_sample=s1,
+            start_sec=s0 / float(SAMPLE_RATE),
+            end_sec=s1 / float(SAMPLE_RATE),
+            text=text,
+            ruby_text=self.annotate_text_offline(storage, text),
+            engine=engine,
+            status=status,
+        )
+        await self.broadcast({"type": "segment", "session_id": sid, "segment": seg})
+        return seg
 
-                # If caught up and there is a pending backfill gap, gently backfill one small piece
-                if (avail - self._processed_sample) < chunk_samples and not self._stopping:
-                    await self._backfill_one_gap_if_idle(sid, storage, audio)
+    async def _save_results(self, sid: str, storage: SessionStorage) -> None:
+        while self._unsaved_texts:
+            seg = await self._add_line(sid, storage, *self._unsaved_texts[0])
+            self._unsaved_texts.popleft()
+            if self._asr_config().enable_realtime_proofread:
+                await self._enqueue_proofread(sid, int(seg["id"]))
+        while self._unsaved_gaps:
+            self._add_gap(storage, *self._unsaved_gaps[0])
+            self._unsaved_gaps.popleft()
 
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            await self.broadcast({"type": "alert", "message": f"转写循环异常：{e}"})
-
-    async def _run_asr_step(
-        self,
-        sid: str,
-        storage: SessionStorage,
-        pcm: np.ndarray,
-        start_sample: int,
-        end_sample: int,
+    def _queue_results(
+        self, texts: list[tuple[int, int, str]], engine: str, losses: list[tuple[int, int]], reason: str
     ) -> None:
-        cfg = self.settings_store.current.asr
-        sr = 16000
-        use_local = cfg.provider == "local_qwen3" or self._cloud_fallback_active
+        self._unsaved_texts.extend((s0, s1, text, engine) for s0, s1, text in texts)
+        self._unsaved_gaps.extend((start, end, reason) for start, end in losses)
 
+    async def _run_asr_step(self, sid: str, storage: SessionStorage, audio: AudioStore, end_sample: int) -> None:
+        cfg = self._asr_config()
+        start_sample = self._processed_sample
+        pcm = audio.read_float32_range(start_sample, end_sample)
         try:
-            if use_local:
-                out = await self.local_asr.step(pcm, start_sample, end_sample, cfg)
-            else:
-                out = await self.cloud_asr.step(pcm, start_sample, end_sample, cfg)
+            out = await self.local_asr.step(pcm, start_sample, end_sample, cfg)
+        except ASRStepError as e:
+            await self._handle_step_failure(sid, storage, e, end_sample, cfg)
+            return
 
-            self._asr_engine_label = out.engine_label
-            self._consecutive_asr_failures = 0
+        self._asr_engine_label = out.engine_label
+        self._consecutive_asr_failures = 0
+        self._queue_results(out.committed_texts, out.engine_label, out.lost_ranges, "切换模型时未能完成转写")
+        self._processed_sample = end_sample
+        self._open_start_sample = out.open_start_sample
+        self._held_tail = out.held_tail
+        await self._save_results(sid, storage)
+        self._save_resume_point(storage, out.draft_text, out.draft_start_sample)
+        draft_ruby = self.annotate_text_offline(storage, out.draft_text) if out.draft_text else ""
+        await self.broadcast(
+            {
+                "type": "draft",
+                "session_id": sid,
+                "draft": {
+                    "text": out.draft_text,
+                    "ruby_text": draft_ruby,
+                    "start_sample": out.draft_start_sample,
+                    "end_sample": out.draft_end_sample,
+                    "start_sec": out.draft_start_sample / float(SAMPLE_RATE),
+                    "end_sec": out.draft_end_sample / float(SAMPLE_RATE),
+                    "processed_sample": end_sample,
+                },
+            },
+            transient=True,
+        )
 
-            # Auto downgrade 1.7B -> 0.6B if consistently slower than real-time chunk
-            if use_local and "1.7B" in cfg.local_model and out.elapsed_sec > (cfg.chunk_interval_sec * 1.45):
-                self._lag_over_limit_count += 1
-                if self._lag_over_limit_count >= 5:
-                    self._lag_over_limit_count = 0
-                    self.settings_store.update({"asr": {"local_model": cfg.fallback_local_model}})
-                    await self.broadcast(
-                        {
-                            "type": "alert",
-                            "message": f"1.7B 连续落后于语速，已自动切换至备用 {cfg.fallback_local_model} 以保持实时低延迟。",
-                        }
-                    )
-            else:
+        # Auto downgrade 1.7B -> 0.6B if consistently slower than real-time chunk
+        if "1.7B" in cfg.local_model and out.elapsed_sec > cfg.chunk_interval_sec * 1.45:
+            self._lag_over_limit_count += 1
+            if self._lag_over_limit_count >= 5:
                 self._lag_over_limit_count = 0
+                await self._downgrade_model(cfg, "1.7B 连续落后于语速")
+        else:
+            self._lag_over_limit_count = 0
 
-            for s0, s1, text in out.committed_texts:
-                ruby = self.annotate_text_offline(storage, text)
-                seg = storage.add_segment(
-                    start_sample=s0,
-                    end_sample=s1,
-                    start_sec=s0 / float(sr),
-                    end_sec=s1 / float(sr),
-                    text=text,
-                    ruby_text=ruby,
-                    engine=out.engine_label,
-                )
-                await self.broadcast({"type": "segment", "session_id": sid, "segment": seg})
-                if cfg.enable_realtime_proofread:
-                    await self._enqueue_proofread(sid, int(seg["id"]))
+    async def _handle_step_failure(
+        self, sid: str, storage: SessionStorage, error: ASRStepError, end_sample: int, cfg: ASRSettings
+    ) -> None:
+        log.error("recognition step failed: %s", error, exc_info=error.__cause__)
+        losses = [*error.lost_ranges, (error.open_start_sample, end_sample)]
+        self._queue_results(error.salvaged, self._asr_engine_label, losses, str(error)[:200])
+        self._processed_sample = self._open_start_sample = end_sample
+        self._held_tail = None
+        await self._save_results(sid, storage)
+        self._save_resume_point(storage)
 
-            draft_ruby = self.annotate_text_offline(storage, out.draft_text) if out.draft_text else ""
-            draft_obj = {
-                "text": out.draft_text,
-                "ruby_text": draft_ruby,
-                "start_sample": out.draft_start_sample,
-                "end_sample": out.draft_end_sample,
-                "start_sec": out.draft_start_sample / float(sr),
-                "end_sec": out.draft_end_sample / float(sr),
-                "processed_sample": end_sample,
-            }
-            storage.set_draft(**{k: v for k, v in draft_obj.items() if k != "ruby_text"})
-            await self.broadcast({"type": "draft", "session_id": sid, "draft": draft_obj})
+        self._consecutive_asr_failures += 1
+        # Downgrade after 2 consecutive local crashes so live class never stalls
+        if self._consecutive_asr_failures >= 2 and await self._downgrade_model(cfg, "本地 1.7B 连续出错"):
+            self._consecutive_asr_failures = 0
+        elif self._consecutive_asr_failures in (1, 10) or self._consecutive_asr_failures % 60 == 0:
+            await self.alert(f"本地转写片段出错（已标待补转，录音不受影响）：{error}")
 
-        except Exception as e:
-            self._consecutive_asr_failures += 1
-            if not use_local:
-                # Cloud failed -> fall back to local model seamlessly without ping-ponging
-                self._cloud_fallback_active = True
-                self.local_asr.reset_stream()
-                await self.broadcast(
-                    {
-                        "type": "alert",
-                        "message": f"云端转写异常（{e}），已切换至本地 {cfg.fallback_local_model} 继续保底转写。",
-                    }
-                )
-                try:
-                    fb_cfg = self.settings_store.current.asr
-                    fb_cfg.local_model = fb_cfg.fallback_local_model
-                    out = await self.local_asr.step(pcm, start_sample, end_sample, fb_cfg)
-                    for s0, s1, text in out.committed_texts:
-                        seg = storage.add_segment(
-                            start_sample=s0,
-                            end_sample=s1,
-                            start_sec=s0 / float(sr),
-                            end_sec=s1 / float(sr),
-                            text=text,
-                            engine=out.engine_label,
-                        )
-                        await self.broadcast({"type": "segment", "session_id": sid, "segment": seg})
-                except Exception:
-                    storage.add_gap(start_sample, end_sample, start_sample / float(sr), end_sample / float(sr), str(e))
-            else:
-                storage.add_gap(start_sample, end_sample, start_sample / float(sr), end_sample / float(sr), str(e))
-                self.local_asr.reset_stream()
-                # Auto-downgrade 1.7B -> 0.6B after 2 consecutive local crashes so live class never stalls
-                if "1.7B" in cfg.local_model and self._consecutive_asr_failures >= 2:
-                    self._consecutive_asr_failures = 0
-                    self.settings_store.update({"asr": {"local_model": cfg.fallback_local_model}})
-                    await self.broadcast(
-                        {
-                            "type": "alert",
-                            "message": f"本地 1.7B 连续出错，已自动切换至备用 {cfg.fallback_local_model} 保底继续转写。",
-                        }
-                    )
-                else:
-                    await self.broadcast(
-                        {"type": "alert", "message": f"本地转写片段出错（已标待补转）：{e}"}
-                    )
+    async def _downgrade_model(self, cfg: ASRSettings, reason: str) -> bool:
+        """For this class only: the next one starts on the model the user chose."""
+        fallback = cfg.fallback_local_model
+        if "1.7B" not in cfg.local_model or not SettingsStore._is_hf_model_complete(fallback):
+            return False
+        self._model_override = fallback
+        await self.alert(f"{reason}，本节课已临时切换至备用 {fallback}，下节课恢复原设置。")
+        return True
 
     async def _flush_active_asr(self, sid: str, storage: SessionStorage) -> None:
-        cfg = self.settings_store.current.asr
-        sr = 16000
-        use_local = cfg.provider == "local_qwen3" or self._cloud_fallback_active
+        end = self._processed_sample
         try:
-            if use_local:
-                out = await self.local_asr.flush(cfg)
-            else:
-                out = await self.cloud_asr.flush(cfg)
-            for s0, s1, text in out.committed_texts:
-                ruby = self.annotate_text_offline(storage, text)
-                seg = storage.add_segment(
-                    start_sample=s0,
-                    end_sample=s1,
-                    start_sec=s0 / float(sr),
-                    end_sec=s1 / float(sr),
-                    text=text,
-                    ruby_text=ruby,
-                    engine=out.engine_label,
-                )
-                await self.broadcast({"type": "segment", "session_id": sid, "segment": seg})
-                if cfg.enable_realtime_proofread:
-                    await self._enqueue_proofread(sid, int(seg["id"]))
-            storage.set_draft(
-                text="",
-                start_sample=self._processed_sample,
-                end_sample=self._processed_sample,
-                start_sec=self._processed_sample / float(sr),
-                end_sec=self._processed_sample / float(sr),
-                processed_sample=self._processed_sample,
-            )
-            await self.broadcast({"type": "draft", "session_id": sid, "draft": {"text": ""}})
-        except Exception:
+            out = await self.local_asr.flush(self._asr_config())
+            texts, losses, label = out.committed_texts, out.lost_ranges, out.engine_label
+        except ASRStepError as e:
+            log.error("final window failed: %s", e, exc_info=e.__cause__)
+            texts, losses, label = e.salvaged, [*e.lost_ranges, (e.open_start_sample, end)], self._asr_engine_label
+        self._queue_results(texts, label, losses, "窗口收尾转写失败")
+        self._open_start_sample = end
+        self._held_tail = None
+        await self._save_results(sid, storage)
+        self._save_resume_point(storage)
+        await self.broadcast({"type": "draft", "session_id": sid, "draft": {"text": ""}}, transient=True)
+
+    async def _backfill_pending_gaps(self, sid: str, storage: SessionStorage, audio: AudioStore) -> None:
+        while await self._backfill_one_slice(sid, storage, audio):
             pass
 
-    async def _backfill_one_gap_if_idle(
-        self, sid: str, storage: SessionStorage, audio: AudioStore
-    ) -> None:
-        gaps = storage.list_gaps(only_pending=True)
-        if not gaps:
-            return
-        g = gaps[0]
-        await self._process_single_gap(sid, storage, audio, g)
-
-    async def _backfill_pending_gaps(
-        self, sid: str, storage: SessionStorage, audio: AudioStore
-    ) -> None:
-        for g in storage.list_gaps(only_pending=True):
-            await self._process_single_gap(sid, storage, audio, g)
-
-    async def _process_single_gap(
-        self, sid: str, storage: SessionStorage, audio: AudioStore, gap: dict[str, Any]
-    ) -> None:
-        cfg = self.settings_store.current.asr
-        sr = audio.sample_rate()
-        s0, s1 = int(gap["start_sample"]), int(gap["end_sample"])
-        # Process in at most 25s slices
-        pos = s0
+    async def _backfill_one_slice(
+        self, sid: str, storage: SessionStorage, audio: AudioStore, slice_sec: int = 25
+    ) -> bool:
+        """Transcribe one short piece of the oldest gap, so live captions are never held up for long."""
+        gap = next(iter(storage.list_gaps(only_pending=True)), None)
+        if gap is None:
+            return False
+        start, end = int(gap["start_sample"]), int(gap["end_sample"])
+        cut = min(end, start + slice_sec * SAMPLE_RATE)
+        if end - cut < 2 * SAMPLE_RATE:
+            cut = end
+        key = (sid, int(gap["id"]))
         try:
-            while pos < s1:
-                nxt = min(s1, pos + 25 * sr)
-                pcm = audio.read_float32_range(pos, nxt)
-                if pcm.size > 0:
-                    text = await self.local_asr.transcribe_offline(pcm, cfg)
-                    if text:
-                        seg = storage.add_segment(
-                            start_sample=pos,
-                            end_sample=nxt,
-                            start_sec=pos / float(sr),
-                            end_sec=nxt / float(sr),
-                            text=text,
-                            engine="backfill",
-                            status="backfilled",
-                        )
-                        await self.broadcast({"type": "segment", "session_id": sid, "segment": seg})
-                pos = nxt
+            pcm = audio.read_float32_range(start, cut)
+            text = await self.local_asr.transcribe_offline(pcm, self._asr_config()) if pcm.size else ""
+        except Exception as e:
+            self._gap_failures[key] = self._gap_failures.get(key, 0) + 1
+            log.error("backfill failed (%s): %s", self._gap_failures[key], e)
+            if self._gap_failures[key] >= 3:
+                storage.mark_gap(gap["id"], "failed")
+            return True
+        if text:
+            await self._add_line(sid, storage, start, cut, text, "backfill", status="backfilled")
+        if cut >= end:
             storage.mark_gap(gap["id"], "done")
-        except Exception:
-            storage.mark_gap(gap["id"], "failed")
+        else:
+            storage.shrink_gap(gap["id"], cut, cut / SAMPLE_RATE)
+        return True
 
     def _apply_handout_to_asr(self, text: str, terms: list[str]) -> None:
         self.local_asr.set_session_hotwords(terms)
@@ -957,7 +1098,7 @@ class SessionManager:
             old_sid, old_id, _ = self._proofread_queue.pop(0)
             self._proofread_deferred_ids.setdefault(old_sid, set()).add(old_id)
         self._proofread_queue.append((sid, seg_id, time.time()))
-        await self.broadcast(self.current_proofread_payload(sid))
+        await self.broadcast(self.current_proofread_payload(sid), transient=True)
 
     async def _proofread_worker_loop(self) -> None:
         """Batch real-time proofread + contextual furigana worker powered by Antigravity CLI (agy).
@@ -1023,10 +1164,13 @@ class SessionManager:
         # Skip snapshots or already manually edited lines
         batch_segs = [
             s for s in batch_segs
-            if not s.get("image_relpath") and not s.get("edited_text") and (s.get("text") or "").strip()
+            if not s.get("image_relpath")
+            and not s.get("edited_text")
+            and not s.get("user_locked")
+            and (s.get("text") or "").strip()
         ]
         if not batch_segs:
-            await self.broadcast(self.current_proofread_payload(sid))
+            await self.broadcast(self.current_proofread_payload(sid), transient=True)
             return {"ok": True, "updated": 0}
 
         first_idx = id_to_idx[int(batch_segs[0]["id"])]
@@ -1044,7 +1188,7 @@ class SessionManager:
         handout = storage.get_handout()
 
         self._proofread_in_flight_ids.update(int(s["id"]) for s in batch_segs)
-        await self.broadcast(self.current_proofread_payload(sid))
+        await self.broadcast(self.current_proofread_payload(sid), transient=True)
 
         updated_count = 0
         try:
@@ -1085,6 +1229,7 @@ class SessionManager:
                     ruby_text=item.get("ruby") or None,
                     prev_text=prev_t,
                     next_text=next_t,
+                    handout_terms=handout.get("terms") or [],
                     furigana_fn=furigana_cb,
                 )
                 if updated:
@@ -1123,7 +1268,7 @@ class SessionManager:
         finally:
             for s in batch_segs:
                 self._proofread_in_flight_ids.discard(int(s["id"]))
-            await self.broadcast(self.current_proofread_payload(sid))
+            await self.broadcast(self.current_proofread_payload(sid), transient=True)
 
     async def proofread_pending_segments(self, sid: str) -> dict[str, Any]:
         """Post-class batch trigger: run agy proofread + contextual furigana on all unprocessed/deferred lines."""
@@ -1135,7 +1280,8 @@ class SessionManager:
             for s in segs
             if not s.get("image_relpath")
             and not s.get("edited_text")
-            and (int(s["id"]) in deferred or s.get("status") == "final")
+            and not s.get("user_locked")
+            and (int(s["id"]) in deferred or s.get("status") in ("final", "backfilled"))
         ]
         if not target_ids:
             return {"ok": True, "processed": 0, "updated": 0}
@@ -1153,7 +1299,7 @@ class SessionManager:
     # --- Metrics Broadcast ---
 
     def current_metrics_payload(self) -> dict[str, Any]:
-        ev = self._last_recorder_event
+        ev = self._telemetry()
         dur = float(ev.get("duration_sec", 0.0))
         total_s = int(ev.get("total_samples", 0))
         sr = 16000
@@ -1163,12 +1309,15 @@ class SessionManager:
 
         pending_gap_sec = 0.0
         if self._active_storage:
-            for g in self._active_storage.list_gaps(only_pending=True):
+            for g in self._active_storage.list_gaps():
+                if g["status"] == "done":
+                    continue
                 pending_gap_sec += max(0.0, float(g["end_sec"]) - float(g["start_sec"]))
 
         return {
             "type": "metrics",
             "recording": self.is_recording,
+            "recorder_problem": self.recorder.problem,
             "session_id": self._active_session_id,
             "duration_sec": dur,
             "rms": float(ev.get("rms", 0.0)) if self.is_recording else 0.0,
@@ -1184,36 +1333,19 @@ class SessionManager:
         while True:
             try:
                 payload = self.current_metrics_payload()
-                await self.broadcast(payload)
-                # Data-flow watchdog: alert if total_samples stops advancing for >= 4s while recording
-                if self.is_recording and self._active_audio is not None:
-                    cur_samples = self._active_audio.total_samples()
-                    now = time.time()
-                    if cur_samples != self._last_watchdog_samples:
-                        self._last_watchdog_samples = cur_samples
-                        self._last_watchdog_ts = now
-                        self._stall_alert_sent = False
-                    elif self._last_watchdog_ts > 0 and (now - self._last_watchdog_ts) >= 4.0 and not self._stall_alert_sent:
-                        self._stall_alert_sent = True
-                        await self.broadcast(
-                            {
-                                "type": "alert",
-                                "message": "⚠️ 检测到录音采样已连续 4 秒未增长，请立即检查麦克风权限或音频设备连接！",
-                            }
-                        )
+                await self.broadcast(payload, transient=True)
+                if self.is_recording and self.recorder.manifest is self._telemetry():
+                    await self._check_level(float(payload["rms"]))
                 # Warn if disk space drops below 1.5 GB during recording
                 free_gb = payload.get("disk_free_gb")
                 if self.is_recording and free_gb is not None and 0 <= free_gb < 1.5:
                     if time.time() - self._last_disk_alert_ts > 120:
                         self._last_disk_alert_ts = time.time()
-                        await self.broadcast(
-                            {
-                                "type": "alert",
-                                "message": f"磁盘剩余空间仅 {free_gb:.2f} GB，请注意及时清理以免长课录音中断。",
-                            }
+                        await self.alert(
+                            f"磁盘剩余空间仅 {free_gb:.2f} GB，请注意及时清理以免长课录音中断。", critical=True
                         )
             except Exception:
-                pass
+                log.exception("metrics loop error")
             await asyncio.sleep(0.5)
 
     def _check_disk_space_warning(self, path: Path) -> None:
@@ -1397,7 +1529,7 @@ class SessionManager:
                     )
                     if updated:
                         await self.broadcast(
-                            {"type": "lookup_update", "session_id": session_id, "lookup": updated}
+                            {"type": "lookup_update", "session_id": session_id, "lookup": updated}, transient=True
                         )
             done_item = storage.update_lookup(
                 lookup_id,
@@ -1473,7 +1605,7 @@ class SessionManager:
                     )
                     if updated:
                         await self.broadcast(
-                            {"type": "lookup_update", "session_id": session_id, "lookup": updated}
+                            {"type": "lookup_update", "session_id": session_id, "lookup": updated}, transient=True
                         )
 
             final_text = "".join(acc).strip()
@@ -1554,7 +1686,8 @@ class SessionManager:
                         "summary_id": summary_id,
                         "stage": stage,
                         "markdown": md,
-                    }
+                    },
+                    transient=True,
                 )
 
         try:
@@ -1582,12 +1715,25 @@ class SessionManager:
                     {"type": "summary_update", "session_id": session_id, "summary": err}
                 )
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, end_class: bool) -> None:
+        """end_class: the user is quitting. Otherwise leave the recorder running for the next backend."""
+        tasks = [self._recovery_task]
+        if self._recovery_task:
+            self._recovery_task.cancel()
+        if end_class and not self.is_recording:
+            await self.recorder.stop_leftover()
         if self.is_recording:
-            await self.stop_recording(generate_summary=False)
-        if self._proofread_task and not self._proofread_task.done():
-            self._proofread_task.cancel()
-        if self._metrics_task and not self._metrics_task.done():
-            self._metrics_task.cancel()
+            if end_class:
+                await self.stop_recording(quitting=True)
+            else:
+                log.warning("backend stopping during a class; the recorder keeps running")
+                await self.recorder.detach()
+                tasks.append(self._asr_loop_task)
+        tasks += [self._proofread_task, self._metrics_task]
+        self.close_clients(1001)  # pages waiting for events would otherwise block the server's exit
+        live = [t for t in tasks if t and not t.done()]
+        for t in live:
+            t.cancel()
+        await asyncio.gather(*live, return_exceptions=True)
         self.furigana.close()
         await self.llm.close()
