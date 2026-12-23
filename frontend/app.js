@@ -1,4 +1,5 @@
 const IS_IPAD_MODE =
+  window.__KOTONOTE_ROLE__ === "ipad" ||
   new URLSearchParams(window.location.search).get("mode") === "ipad" ||
   /iPad|iPhone|Android/i.test(navigator.userAgent);
 
@@ -267,7 +268,9 @@ const state = {
   expandedConflictIds: new Set(),
   lastPendingJumpIdx: -1,
   lastSeq: 0,
+  epoch: "",
   ws: null,
+  lastWsMessageTs: 0,
   lastMenuSyncTs: 0,
 };
 
@@ -1135,6 +1138,10 @@ el.btnCopyAnswer.addEventListener("click", async () => {
 
 function playAudioAt(sec) {
   if (!state.session) return;
+  if (IS_IPAD_MODE) {
+    showAlert("课堂录音只保存在 Mac 上，请在 Mac 端回听。");
+    return;
+  }
   if (state.recording && !state.playbackHeadphoneConfirmed) {
     const ok = window.confirm(
       "当前正在录课：若未佩戴耳机，扬声器外放会打扰课堂且被麦克风重录进字幕。\n\n请确认已佩戴耳机后再回听？"
@@ -1350,10 +1357,12 @@ document.getElementById("lesson-num-input")?.addEventListener("keydown", (e) => 
 });
 
 el.sessionTitle.addEventListener("click", () => {
-  if (state.session) openRenameLessonModal(state.session);
+  if (state.session && !IS_IPAD_MODE) openRenameLessonModal(state.session);
 });
 
 async function stopRecordingFlow(generateSummary) {
+  const next = generateSummary ? "结束后会立即生成课堂总结。" : "结束后不会自动生成总结。";
+  if (!window.confirm(`确定要结束本节课的录音吗？\n\n已录制 ${el.recTimer.textContent}。${next}`)) return;
   el.btnStartStop.disabled = true;
   if (el.btnStopOnly) el.btnStopOnly.disabled = true;
   try {
@@ -1938,12 +1947,18 @@ function connectWS() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const qs = new URLSearchParams();
   if (TOKEN) qs.set("token", TOKEN);
-  if (state.lastSeq > 0) qs.set("last_seq", String(state.lastSeq));
+  if (state.lastSeq > 0) {
+    qs.set("last_seq", String(state.lastSeq));
+    qs.set("epoch", state.epoch);
+  }
   const qStr = qs.toString();
   const ws = new WebSocket(`${proto}//${location.host}/ws${qStr ? `?${qStr}` : ""}`);
   state.ws = ws;
+  state.lastWsMessageTs = Date.now();
 
   ws.onmessage = (ev) => {
+    if (state.ws !== ws) return;
+    state.lastWsMessageTs = Date.now();
     let msg;
     try {
       msg = JSON.parse(ev.data);
@@ -1956,20 +1971,92 @@ function connectWS() {
     handleEvent(msg);
   };
 
-  ws.onclose = () => {
+  ws.onclose = (ev) => {
+    if (state.ws !== ws) return; // already replaced
+    if (ev.code === 4401 || ev.code === 4403) {
+      showAlert("与 Mac 的连接已失效。请在 Mac 端开启 iPad 协作，并重新扫描二维码。");
+      setTimeout(connectWS, 10000);
+      return;
+    }
     setTimeout(connectWS, 1500);
   };
 }
 
+// The Mac sends something every 0.5 s. Silence means a dead connection that never reported closing,
+// which is common after an iPad wakes up.
+function reconnectIfSilent() {
+  if (!state.ws || state.ws.readyState > WebSocket.OPEN) return;
+  if (Date.now() - state.lastWsMessageTs < 6000) return;
+  const stale = state.ws;
+  connectWS();
+  stale.close();
+}
+setInterval(reconnectIfSilent, 2000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) reconnectIfSilent();
+});
+
+// Some events are gone for good (long sleep, restarted backend): fetch the session again.
+// Rows are merged in, so a selection the user is making stays where it is.
+async function resyncSession() {
+  try {
+    const boot = await api("/api/bootstrap");
+    const target = (boot.recording && boot.active_session_id) || state.session?.id || boot.latest_session_id;
+    if (!target) return;
+    if (!state.session || state.session.id !== target) {
+      await loadSession(target);
+      return;
+    }
+    const data = await api(`/api/sessions/${target}`);
+    const known = new Map(state.segments.map((s) => [s.id, s]));
+    for (const seg of data.segments || []) {
+      const old = known.get(seg.id);
+      const same = old && ["version", "status", "text", "edited_text", "ruby_text", "refined_candidate"].every((k) => old[k] === seg[k]);
+      if (!same) appendSegmentLive(seg);
+    }
+    state.session = data.session;
+    state.recording = Boolean(data.is_active_recording);
+    state.lookups = data.lookups || [];
+    state.summaries = data.summaries || [];
+    state.activeSummary = state.summaries[0] || state.activeSummary;
+    renderHandoutUI(data.handout || { text: "", terms: [] });
+    if (data.proofread) renderProofreadBar(data.proofread);
+    updateRecordingButtons();
+    renderLookupsList();
+    renderActiveLookup();
+    renderSummary();
+  } catch (err) {
+    showAlert(`重新同步失败，稍后自动重试：${err.message}`);
+    setTimeout(resyncSession, 3000);
+  }
+}
+
 function handleEvent(msg) {
   switch (msg.type) {
+    case "hello":
+      if (state.epoch !== msg.epoch) {
+        state.epoch = msg.epoch;
+        state.lastSeq = 0; // numbering restarted with the backend
+      }
+      break;
+
+    case "resync":
+      resyncSession();
+      break;
+
     case "metrics": {
+      if (state.session && msg.session_id === state.session.id && state.recording !== Boolean(msg.recording)) {
+        state.recording = Boolean(msg.recording);
+        updateRecordingButtons();
+      }
       el.recTimer.textContent = formatTs(msg.duration_sec || 0);
       const pct = Math.min(100, Math.max(4, Math.round((msg.rms || 0) * 600)));
       el.levelBar.style.width = `${pct}%`;
       if (msg.recording) {
-        el.recDot.className = "dot dot-rec";
-        el.recSaved.textContent = msg.last_saved_ago_sec != null ? `${Math.round(msg.last_saved_ago_sec)}s 前落盘` : "录制中";
+        el.recDot.className = msg.recorder_problem ? "dot dot-warn" : "dot dot-rec";
+        el.recSaved.textContent = msg.recorder_problem
+          ? "⚠️ 录音中断，恢复中"
+          : msg.last_saved_ago_sec != null ? `${Math.round(msg.last_saved_ago_sec)}s 前落盘` : "录制中";
         if (
           IS_IPAD_MODE &&
           msg.session_id &&

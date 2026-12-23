@@ -1,9 +1,10 @@
 import AVFoundation
 import Cocoa
 import Darwin
+import UserNotifications
 import WebKit
 
-final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
+final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var statusItem: NSStatusItem!
@@ -15,6 +16,26 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
     private var isAlwaysOnTop = false
     private var currentSessionPath: String?
     private var sleepAssertion: NSObjectProtocol?
+
+    private var isQuitting = false
+    private var pageLoaded = false
+    private var restartFailures = 0
+    private var healthTimer: Timer?
+    private var lastHealthy = ProcessInfo.processInfo.systemUptime
+    private var recorderProblem = ""
+    private var askedForNotifications = false
+
+    /// Talks to this Mac only, so a system proxy (e.g. Clash Verge) must never be involved.
+    private let loopback: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        return URLSession(configuration: config)
+    }()
+
+    private let supportDir = ProcessInfo.processInfo.environment["KOTONOTE_SUPPORT_DIR"]
+        ?? NSHomeDirectory() + "/Library/Application Support/KotoNote"
+    /// Exists exactly while a class is being recorded, whichever process is alive.
+    private var recordingFile: String { supportDir + "/runtime/recording.json" }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -37,8 +58,26 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         return true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        shutdownBackend()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isQuitting { return .terminateLater }
+        if FileManager.default.fileExists(atPath: recordingFile) {
+            showMainWindow()
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "正在录课，确定要退出吗？"
+            alert.informativeText = "退出会结束本节课的录音。已录内容会保存，尚未转写的部分会在下次打开时补齐。"
+            alert.addButton(withTitle: "继续录课")
+            alert.addButton(withTitle: "结束录音并退出")
+            if alert.runModal() != .alertSecondButtonReturn { return .terminateCancel }
+        }
+        isQuitting = true
+        healthTimer?.invalidate()
+        statusItem.button?.title = "正在保存…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.shutdownBackend()
+            DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
+        }
+        return .terminateLater
     }
 
     // MARK: - Main Menu (Enables Cmd+C/V/X/A/Z/Q inside WKWebView)
@@ -147,6 +186,7 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
         webView.autoresizingMask = [.width, .height]
         webView.navigationDelegate = self
+        webView.uiDelegate = self
 
         // Clean native splash HTML while local backend spins up
         let splash = """
@@ -224,10 +264,37 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         if FileManager.default.fileExists(atPath: parent + "/backend") {
             return parent
         }
-        return "/Users/yukio/.gemini/antigravity/scratch/kotonote"
+        return parent
     }
 
     private func startBackendAndLoadUI() {
+        backendPort = findFreePort()
+        authToken = randomToken()
+        rotateLogs()
+        launchBackend()
+        pollHealthAndOpen(attempt: 0)
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.checkHealth() }
+    }
+
+    private var logFile: String {
+        (ProcessInfo.processInfo.environment["KOTONOTE_LOG_DIR"] ?? NSHomeDirectory() + "/Library/Logs/KotoNote") + "/backend.log"
+    }
+
+    /// Keep the logs of the last five launches: they are the only evidence after a crash.
+    private func rotateLogs() {
+        let fm = FileManager.default
+        let dir = (logFile as NSString).deletingLastPathComponent
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let size = (try? fm.attributesOfItem(atPath: logFile))?[.size] as? NSNumber
+        guard (size?.intValue ?? 0) > 0 else { return }
+        try? fm.removeItem(atPath: "\(dir)/backend.5.log")
+        for i in stride(from: 4, through: 1, by: -1) {
+            try? fm.moveItem(atPath: "\(dir)/backend.\(i).log", toPath: "\(dir)/backend.\(i + 1).log")
+        }
+        try? fm.moveItem(atPath: logFile, toPath: "\(dir)/backend.1.log")
+    }
+
+    private func launchBackend() {
         let root = resolveProjectRoot()
         let pythonPath = root + "/backend/.venv/bin/python"
         let backendDir = root + "/backend"
@@ -256,9 +323,6 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
             return
         }
 
-        backendPort = findFreePort()
-        authToken = randomToken()
-
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pythonPath)
         proc.currentDirectoryURL = URL(fileURLWithPath: backendDir)
@@ -269,10 +333,12 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
             "--host", "0.0.0.0",
             "--port", "\(backendPort)",
             "--log-level", "warning",
+            "--timeout-graceful-shutdown", "5",
         ]
         var env = ProcessInfo.processInfo.environment
         env["KOTONOTE_TOKEN"] = authToken
         env["KOTONOTE_PORT"] = "\(backendPort)"
+        env["KOTONOTE_PARENT_PID"] = "\(ProcessInfo.processInfo.processIdentifier)"
         env["KOTONOTE_RECORDER_BIN"] = recorderBin
         env["KOTONOTE_OCR_BIN"] = ocrBin
         env["KOTONOTE_QR_BIN"] = qrBin
@@ -282,33 +348,111 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         // Never route local loopback traffic through system proxy (e.g. Clash Verge)
         env["NO_PROXY"] = "127.0.0.1,localhost,::1"
         env["no_proxy"] = "127.0.0.1,localhost,::1"
-        // Ensure /Users/yukio/bin and ~/.local/bin are visible for codex / helpers
+        // Ensure ~/bin and ~/.local/bin are visible for codex / helpers
         let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = "\(NSHomeDirectory())/bin:\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:\(existingPath)"
         proc.environment = env
 
-        let logDir = NSHomeDirectory() + "/Library/Logs/KotoNote"
-        try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
-        let logFile = logDir + "/backend.log"
-        FileManager.default.createFile(atPath: logFile, contents: nil)
-        if let fh = FileHandle(forWritingAtPath: logFile) {
-            fh.seekToEndOfFile()
-            proc.standardOutput = fh
-            proc.standardError = fh
+        let logFD = open(logFile, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        if logFD >= 0 {
+            let log = FileHandle(fileDescriptor: logFD, closeOnDealloc: true)
+            proc.standardOutput = log
+            proc.standardError = log
+        }
+        proc.terminationHandler = { [weak self] ended in
+            DispatchQueue.main.async { self?.backendEnded(status: ended.terminationStatus) }
         }
 
         do {
             try proc.run()
             backendProcess = proc
+            lastHealthy = ProcessInfo.processInfo.systemUptime
         } catch {
             showFatalHTML("无法启动本机后台服务：\(error.localizedDescription)")
+        }
+    }
+
+    /// The recorder keeps capturing while the backend is down; the new backend picks it up again.
+    /// Same port and token, so open pages (iPad included) reconnect by themselves.
+    private func backendEnded(status: Int32) {
+        guard !isQuitting else { return }
+        restartFailures += 1
+        NSLog("KotoNote backend ended (status %d), restart %d", status, restartFailures)
+        if restartFailures == 5 {
+            showFatalHTML("本机后台服务反复退出，仍在重试。请查看 ~/Library/Logs/KotoNote/backend.log")
+            pageLoaded = false
+        }
+        if restartFailures >= 3 && !pageLoaded { backendPort = findFreePort() }
+        let delays = [0.5, 1, 2, 5]
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[min(restartFailures, delays.count) - 1]) {
+            guard !self.isQuitting else { return }
+            self.launchBackend()
+            if !self.pageLoaded { self.pollHealthAndOpen(attempt: 0) }
+        }
+    }
+
+    // MARK: - Health (independent of the web page, which may be hidden or stuck)
+
+    private func checkHealth() {
+        guard !isQuitting, backendProcess?.isRunning == true,
+              let url = URL(string: "http://127.0.0.1:\(backendPort)/api/health") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.5
+        loopback.dataTask(with: req) { [weak self] data, resp, _ in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            let body = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            DispatchQueue.main.async { self?.healthChecked(ok ? body : nil) }
+        }.resume()
+    }
+
+    private func healthChecked(_ health: [String: Any]?) {
+        guard !isQuitting else { return }
+        let now = ProcessInfo.processInfo.systemUptime  // does not advance while the Mac sleeps
+        guard let health else {
+            if now - lastHealthy > 45, let proc = backendProcess, proc.isRunning {
+                NSLog("KotoNote backend stopped answering, replacing it")
+                lastHealthy = now
+                kill(proc.processIdentifier, SIGKILL)
+            }
             return
         }
+        lastHealthy = now
+        restartFailures = 0
+        if health["recording"] as? Bool == true { askForNotificationsOnce() }
+        let problem = health["recorder_problem"] as? String ?? ""
+        if problem != recorderProblem {
+            recorderProblem = problem
+            recorderProblemChanged()
+        }
+    }
 
-        pollHealthAndOpen(attempt: 0)
+    private func recorderProblemChanged() {
+        let content = UNMutableNotificationContent()
+        if recorderProblem.isEmpty {
+            content.title = "录音已恢复"
+            content.body = "KotoNote 正在继续录课。"
+        } else {
+            statusItem.button?.title = "⚠️ 录音中断"
+            statusMenuLabel.title = recorderProblem
+            NSApp.requestUserAttention(.criticalRequest)
+            content.title = "⚠️ KotoNote 录音中断"
+            content.body = recorderProblem
+            content.sound = .default
+        }
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "recorder", content: content, trigger: nil)
+        )
+    }
+
+    private func askForNotificationsOnce() {
+        guard !askedForNotifications else { return }
+        askedForNotifications = true
+        UNUserNotificationCenter.current().delegate = self
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
     private func pollHealthAndOpen(attempt: Int) {
+        if isQuitting || pageLoaded { return }
         if attempt > 60 {
             showFatalHTML("本机后台服务启动超时，请查看 ~/Library/Logs/KotoNote/backend.log")
             return
@@ -316,10 +460,12 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         guard let url = URL(string: "http://127.0.0.1:\(backendPort)/api/health") else { return }
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.0
-        URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
+        loopback.dataTask(with: req) { [weak self] _, resp, _ in
             guard let self else { return }
             if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
                 DispatchQueue.main.async {
+                    if self.pageLoaded { return }
+                    self.pageLoaded = true
                     let pageURL = URL(string: "http://127.0.0.1:\(self.backendPort)/?token=\(self.authToken)")!
                     self.webView.load(URLRequest(url: pageURL))
                 }
@@ -341,21 +487,76 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         }
     }
 
+    /// Runs off the main thread. Never returns with a backend or recorder left behind.
     private func shutdownBackend() {
-        guard backendPort > 0 else { return }
-        if let url = URL(string: "http://127.0.0.1:\(backendPort)/api/shutdown") {
-            var req = URLRequest(url: url)
+        if let proc = backendProcess, proc.isRunning {
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(backendPort)/api/shutdown")!)
             req.httpMethod = "POST"
             req.setValue(authToken, forHTTPHeaderField: "X-KotoNote-Token")
-            req.timeoutInterval = 2.0
-            let sem = DispatchSemaphore(value: 0)
-            URLSession.shared.dataTask(with: req) { _, _, _ in sem.signal() }.resume()
-            _ = sem.wait(timeout: .now() + 2.5)
+            req.timeoutInterval = 20
+            let answered = DispatchSemaphore(value: 0)
+            loopback.dataTask(with: req) { _, _, _ in answered.signal() }.resume()
+            _ = answered.wait(timeout: .now() + 21)
+            if !waitForExit(proc, seconds: 6) {
+                proc.terminate()
+                if !waitForExit(proc, seconds: 5) { kill(proc.processIdentifier, SIGKILL) }
+            }
         }
-        if let proc = backendProcess, proc.isRunning {
-            proc.terminate()
+        stopLeftoverRecorder()
+    }
+
+    private func waitForExit(_ proc: Process, seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while proc.isRunning && Date() < deadline { usleep(50_000) }
+        return !proc.isRunning
+    }
+
+    /// Only needed when the backend could not end the class itself.
+    private func stopLeftoverRecorder() {
+        guard let data = FileManager.default.contents(atPath: recordingFile),
+              let wish = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let dir = wish["session_dir"] as? String else { return }
+        let lock = open(dir + "/recorder.lock", O_RDWR)
+        if lock >= 0 {
+            // A held lock proves the PID belongs to a live recorder and was not reused
+            if flock(lock, LOCK_EX | LOCK_NB) != 0,
+               let text = try? String(contentsOfFile: dir + "/recorder.pid", encoding: .utf8),
+               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 {
+                kill(pid, SIGTERM)
+            }
+            close(lock)
         }
-        backendProcess = nil
+        try? FileManager.default.removeItem(atPath: recordingFile)
+    }
+
+    // MARK: - Web dialogs (without these, confirm() silently answers "no" and file pickers never open)
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.addButton(withTitle: "好")
+        alert.beginSheetModal(for: window) { _ in completionHandler() }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let parts = message.components(separatedBy: "\n\n")
+        let alert = NSAlert()
+        alert.messageText = parts[0]
+        alert.informativeText = parts.dropFirst().joined(separator: "\n\n")
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { completionHandler($0 == .alertFirstButtonReturn) }
+    }
+
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.image]
+        panel.beginSheetModal(for: window) { completionHandler($0 == .OK ? panel.urls : nil) }
     }
 
     // MARK: - WKWebView White-Screen Auto Recovery
@@ -404,6 +605,9 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
             let timer = (body["timer"] as? String) ?? "00:00:00"
             let lag = (body["lag"] as? String) ?? "0.0"
             let asrLabel = (body["asrLabel"] as? String) ?? ""
+            if !recorderProblem.isEmpty || isQuitting {
+                break  // keep the warning visible
+            }
             if rec {
                 statusItem.button?.title = "● \(timer)"
                 statusMenuLabel.title = "录课中 \(timer) · \(asrLabel)（落后 \(lag)s）"
@@ -415,6 +619,13 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         default:
             break
         }
+    }
+}
+
+extension KotoNoteAppDelegate: UNUserNotificationCenterDelegate {
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound])  // also while KotoNote is in front
     }
 }
 

@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/Users/yukio/.gemini/antigravity/scratch/kotonote"
-BUILD_DIR="$ROOT/build"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUILD_DIR="${KOTONOTE_BUILD_DIR:-$ROOT/build}"
 APP_DIR="$BUILD_DIR/KotoNote.app"
+
+# Replacing binaries that are in use can crash a class in progress
+if pgrep -f "$APP_DIR/Contents/" >/dev/null || pgrep -f "$BUILD_DIR/kotonote-recorder" >/dev/null; then
+  echo "KotoNote is running from $APP_DIR. Quit it before building." >&2
+  exit 1
+fi
 
 mkdir -p "$BUILD_DIR"
 
@@ -40,6 +46,7 @@ swiftc -O "$ROOT/native/App/main.swift" \
   -framework WebKit \
   -framework AVFoundation \
   -framework Security \
+  -framework UserNotifications \
   -o "$APP_DIR/Contents/MacOS/KotoNote"
 
 echo "[6/6] Assembling KotoNote.app bundle..."
