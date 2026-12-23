@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 
-ROOT = Path("/Users/yukio/.gemini/antigravity/scratch/kotonote")
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.asr_engine import pcm_float32_to_wav_bytes

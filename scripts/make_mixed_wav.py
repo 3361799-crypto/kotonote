@@ -6,7 +6,7 @@ import subprocess
 import wave
 from pathlib import Path
 
-ROOT = Path("/Users/yukio/.gemini/antigravity/scratch/kotonote")
+ROOT = Path(__file__).resolve().parents[1]
 AUDIO_DIR = ROOT / "tests/audio"
 AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 

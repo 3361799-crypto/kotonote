@@ -23,7 +23,7 @@ from pathlib import Path
 import httpx
 import websockets
 
-ROOT = Path("/Users/yukio/.gemini/antigravity/scratch/kotonote")
+ROOT = Path(__file__).resolve().parents[1]
 TMP = Path(tempfile.mkdtemp(prefix="kotonote_e2e_"))
 PORT = 18923
 MOCK_LLM_PORT = 18924

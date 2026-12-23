@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path("/Users/yukio/.gemini/antigravity/scratch/kotonote")
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 TMP = Path(tempfile.mkdtemp(prefix="kotonote_ipad_test_"))
@@ -78,19 +78,25 @@ def test_lan_and_snapshot_api() -> None:
         assert r_on.status_code == 200, r_on.text
         assert r_on.json()["enabled"] is True
 
+        # The QR code carries the iPad's own token, never the Mac's
+        pad = srv.ipad_token
+        assert pad != "secret-ipad-token"
+        assert all(f"token={pad}&" in u for u in r_on.json()["urls"])
+        assert ext_client.get("/api/bootstrap?token=secret-ipad-token").status_code == 401
+
         # 4. External iPad with wrong token -> 401
         r_bad = ext_client.get("/api/bootstrap?token=wrong")
         assert r_bad.status_code == 401, f"Expected 401 on wrong token, got {r_bad.status_code}"
 
         # 5. External iPad with valid token -> 200 (both HTML page and API)
-        r_page = ext_client.get("/?token=secret-ipad-token&mode=ipad")
+        r_page = ext_client.get(f"/?token={pad}&mode=ipad")
         assert r_page.status_code == 200 and "__KOTONOTE_TOKEN__" in r_page.text
-        r_ok = ext_client.get("/api/bootstrap?token=secret-ipad-token")
+        r_ok = ext_client.get(f"/api/bootstrap?token={pad}")
         assert r_ok.status_code == 200, f"Expected 200 for iPad, got {r_ok.status_code}: {r_ok.text}"
 
         # 6. External iPad cannot toggle LAN (Mac-only endpoint) -> 403
         r_mac_only = ext_client.post(
-            "/api/lan/toggle?token=secret-ipad-token", json={"enabled": False}
+            f"/api/lan/toggle?token={pad}", json={"enabled": False}
         )
         assert r_mac_only.status_code == 403, f"Expected 403 for Mac-only endpoint, got {r_mac_only.status_code}"
 
@@ -104,7 +110,7 @@ def test_lan_and_snapshot_api() -> None:
         )
         snap_b64 = "data:image/png;base64," + base64.b64encode(tiny_png).decode("ascii")
         r_snap = ext_client.post(
-            f"/api/sessions/{sid}/snapshots?token=secret-ipad-token",
+            f"/api/sessions/{sid}/snapshots?token={pad}",
             json={"image_base64": snap_b64, "filename": "board.png", "note": "第23课板书：授受动词"},
         )
         assert r_snap.status_code == 200, f"Snapshot upload failed: {r_snap.text}"
@@ -114,7 +120,7 @@ def test_lan_and_snapshot_api() -> None:
         fname = seg["image_relpath"].split("/")[-1]
 
         # 8. Fetch snapshot image via <img>-style query token URL from iPad
-        r_img = ext_client.get(f"/api/sessions/{sid}/snapshots/{fname}?token=secret-ipad-token")
+        r_img = ext_client.get(f"/api/sessions/{sid}/snapshots/{fname}?token={pad}")
         assert r_img.status_code == 200, r_img.text
         assert r_img.content == tiny_png
 
@@ -141,8 +147,13 @@ def test_lan_and_snapshot_api() -> None:
         # 11. Toggle LAN back OFF and verify iPad immediately blocked again
         r_off = client.post("/api/lan/toggle", headers=headers, json={"enabled": False})
         assert r_off.status_code == 200 and r_off.json()["enabled"] is False
-        r_reblocked = ext_client.get("/api/bootstrap?token=secret-ipad-token")
-        assert r_reblocked.status_code == 403
+        assert ext_client.get(f"/api/bootstrap?token={pad}").status_code == 403
+
+        # 12. Switching it on again needs a new scan: the old token stays dead
+        client.post("/api/lan/toggle", headers=headers, json={"enabled": True})
+        assert srv.ipad_token != pad
+        assert ext_client.get(f"/api/bootstrap?token={pad}").status_code == 401
+        client.post("/api/lan/toggle", headers=headers, json={"enabled": False})
 
     print("[PASS] LAN security gate, iPad auth, board snapshots & Google Drive snapshot archiving all verified")
 
