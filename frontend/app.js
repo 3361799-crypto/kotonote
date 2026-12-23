@@ -1,0 +1,2429 @@
+const IS_IPAD_MODE =
+  new URLSearchParams(window.location.search).get("mode") === "ipad" ||
+  /iPad|iPhone|Android/i.test(navigator.userAgent);
+
+if (IS_IPAD_MODE) {
+  document.body.classList.add("ipad-mode");
+}
+
+const TOKEN =
+  window.__KOTONOTE_TOKEN__ ||
+  new URLSearchParams(window.location.search).get("token") ||
+  "";
+
+function authHeaders(extra = {}) {
+  const h = { ...extra };
+  if (TOKEN) h["X-KotoNote-Token"] = TOKEN;
+  return h;
+}
+
+async function api(path, options = {}) {
+  const opts = { ...options, headers: authHeaders(options.headers || {}) };
+  if (opts.body && typeof opts.body === "object" && !(opts.body instanceof FormData)) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(opts.body);
+  }
+  const resp = await fetch(path, opts);
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`;
+    try {
+      const data = await resp.json();
+      msg = data.detail || data.error || msg;
+    } catch {}
+    throw new Error(msg);
+  }
+  const ct = resp.headers.get("content-type") || "";
+  if (ct.includes("application/json")) return resp.json();
+  return resp.text();
+}
+
+function postNative(type, payload = {}) {
+  try {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kotonoteNative) {
+      window.webkit.messageHandlers.kotonoteNative.postMessage({ type, ...payload });
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function formatTs(sec) {
+  const n = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = String(Math.floor(n / 3600)).padStart(2, "0");
+  const m = String(Math.floor((n % 3600) / 60)).padStart(2, "0");
+  const s = String(n % 60).padStart(2, "0");
+  return `${h}:${m}:${s}`;
+}
+
+function parseTsToSec(tsStr) {
+  const parts = String(tsStr).split(":").map(Number);
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return 0;
+}
+
+async function copyTextSafe(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {}
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    ta.remove();
+  }
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderRubyHtml(rubyText, fallbackPlain) {
+  const src = rubyText && String(rubyText).trim() ? String(rubyText) : String(fallbackPlain || "");
+  if (!src) return "";
+  const re = /([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+)\[([ぁ-ゖァ-ヶー]+)\]/g;
+  let out = "";
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    if (m.index > lastIdx) {
+      out += escapeHtml(src.slice(lastIdx, m.index));
+    }
+    out += `<ruby>${escapeHtml(m[1])}<rt>${escapeHtml(m[2])}</rt></ruby>`;
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx < src.length) {
+    out += escapeHtml(src.slice(lastIdx));
+  }
+  return out;
+}
+
+// Lightweight offline Markdown renderer with table + clickable [HH:MM:SS] support
+function renderMarkdown(md) {
+  if (!md) return "";
+  const lines = String(md).replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let inList = null;
+  let inTable = false;
+  let tableRows = [];
+
+  const flushList = () => {
+    if (inList) {
+      out.push(`</${inList}>`);
+      inList = null;
+    }
+  };
+
+  const formatInline = (text) => {
+    let s = escapeHtml(text);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    // Turn [01:12:10] or 01:12:10 into clickable audio jump buttons
+    s = s.replace(/\[(\d{2}:\d{2}:\d{2})\]/g, (_, ts) => {
+      return `<button class="md-ts-link" data-ts="${ts}" title="点击回听此时间原声">▶ ${ts}</button>`;
+    });
+    return s;
+  };
+
+  const flushTable = () => {
+    if (!inTable || tableRows.length === 0) return;
+    let html = "<table><thead><tr>";
+    const headers = tableRows[0];
+    headers.forEach((h) => {
+      html += `<th>${formatInline(h)}</th>`;
+    });
+    html += "</tr></thead><tbody>";
+    for (let i = 1; i < tableRows.length; i++) {
+      html += "<tr>";
+      tableRows[i].forEach((cell) => {
+        html += `<td>${formatInline(cell)}</td>`;
+      });
+      html += "</tr>";
+    }
+    html += "</tbody></table>";
+    out.push(html);
+    inTable = false;
+    tableRows = [];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+      flushList();
+      const cells = trimmed
+        .slice(1, -1)
+        .split("|")
+        .map((c) => c.trim());
+      if (cells.every((c) => /^:?-{2,}:?$/.test(c))) {
+        inTable = true;
+        continue;
+      }
+      inTable = true;
+      tableRows.push(cells);
+      continue;
+    } else if (inTable) {
+      flushTable();
+    }
+
+    if (!trimmed) {
+      flushList();
+      continue;
+    }
+
+    const hMatch = trimmed.match(/^(#{1,3})\s+(.*)$/);
+    if (hMatch) {
+      flushList();
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${formatInline(hMatch[2])}</h${lvl}>`);
+      continue;
+    }
+
+    if (trimmed.startsWith(">")) {
+      flushList();
+      out.push(`<blockquote>${formatInline(trimmed.replace(/^>\s?/, ""))}</blockquote>`);
+      continue;
+    }
+
+    const ulMatch = trimmed.match(/^[-*•]\s+(.*)$/);
+    if (ulMatch) {
+      if (inList !== "ul") {
+        flushList();
+        inList = "ul";
+        out.push("<ul>");
+      }
+      out.push(`<li>${formatInline(ulMatch[1])}</li>`);
+      continue;
+    }
+
+    const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+    if (olMatch) {
+      if (inList !== "ol") {
+        flushList();
+        inList = "ol";
+        out.push("<ol>");
+      }
+      out.push(`<li>${formatInline(olMatch[1])}</li>`);
+      continue;
+    }
+
+    flushList();
+    out.push(`<p>${formatInline(trimmed)}</p>`);
+  }
+
+  flushTable();
+  flushList();
+  return out.join("\n");
+}
+
+// --- Application State ---
+const MAX_VISIBLE_DOM = 260;
+
+const state = {
+  session: null,
+  recording: false,
+  segments: [],
+  renderStartIndex: 0,
+  draft: null,
+  lookups: [],
+  activeLookupId: null,
+  summaries: [],
+  activeSummary: null,
+  settings: null,
+  keychainStatus: {},
+  devices: [],
+  // Selection freeze & scroll follow state
+  autoFollow: true,
+  isMouseSelecting: false,
+  selectionFrozen: false,
+  pendingSegments: [],
+  pendingDraft: null,
+  pendingNewCount: 0,
+  // Current popup selection snapshot
+  selectionSnapshot: null,
+  searchQuery: "",
+  alwaysOnTop: false,
+  playbackHeadphoneConfirmed: false,
+  currentHandoutTerms: [],
+  showFurigana: true,
+  proofreadStatus: null,
+  expandedConflictIds: new Set(),
+  lastPendingJumpIdx: -1,
+  lastSeq: 0,
+  ws: null,
+  lastMenuSyncTs: 0,
+};
+
+// DOM references
+const el = {
+  sessionTitle: document.getElementById("session-title-badge"),
+  recDot: document.getElementById("rec-dot"),
+  recTimer: document.getElementById("rec-timer"),
+  levelBar: document.getElementById("level-bar"),
+  recSaved: document.getElementById("rec-saved"),
+  asrDot: document.getElementById("asr-dot"),
+  asrLabel: document.getElementById("asr-label"),
+  asrLag: document.getElementById("asr-lag"),
+  asrGap: document.getElementById("asr-gap"),
+  statusAiLabel: document.getElementById("status-ai-label"),
+  diskFree: document.getElementById("disk-free"),
+  btnStopOnly: document.getElementById("btn-stop-only"),
+  btnStartStop: document.getElementById("btn-start-stop"),
+  btnToggleFurigana: document.getElementById("btn-toggle-furigana"),
+  btnCheckpoint: document.getElementById("btn-checkpoint"),
+  btnArchiveGdrive: document.getElementById("btn-archive-gdrive"),
+  btnPin: document.getElementById("btn-pin"),
+  btnFinder: document.getElementById("btn-finder"),
+  btnSettings: document.getElementById("btn-settings"),
+  btnSessions: document.getElementById("btn-sessions"),
+  alertBanner: document.getElementById("alert-banner"),
+  alertText: document.getElementById("alert-text"),
+  alertDismiss: document.getElementById("alert-dismiss"),
+  transcriptScroll: document.getElementById("transcript-scroll"),
+  transcriptList: document.getElementById("transcript-list"),
+  transcriptEmpty: document.getElementById("transcript-empty"),
+  transcriptCount: document.getElementById("transcript-count"),
+  freezeBadge: document.getElementById("freeze-badge"),
+  loadOlderWrap: document.getElementById("load-older-wrap"),
+  btnLoadOlder: document.getElementById("btn-load-older"),
+  draftRow: document.getElementById("draft-row"),
+  draftTsText: document.getElementById("draft-ts-text"),
+  draftText: document.getElementById("draft-text"),
+  btnBackLive: document.getElementById("btn-back-live"),
+  pendingNewCount: document.getElementById("pending-new-count"),
+  searchInput: document.getElementById("search-input"),
+  audioBar: document.getElementById("audio-bar"),
+  audioBarLabel: document.getElementById("audio-bar-label"),
+  audioPlayer: document.getElementById("audio-player"),
+  btnCloseAudio: document.getElementById("btn-close-audio"),
+  popover: document.getElementById("selection-popover"),
+  popoverAskRow: document.getElementById("popover-ask-row"),
+  popoverAskInput: document.getElementById("popover-ask-input"),
+  popoverAskSend: document.getElementById("popover-ask-send"),
+  // Right pane
+  lookupCountBadge: document.getElementById("lookup-count-badge"),
+  aiEmpty: document.getElementById("ai-empty"),
+  aiDetail: document.getElementById("ai-detail"),
+  aiTsBtn: document.getElementById("ai-ts-btn"),
+  aiActionTag: document.getElementById("ai-action-tag"),
+  aiModelTag: document.getElementById("ai-model-tag"),
+  aiStatusTag: document.getElementById("ai-status-tag"),
+  aiSelectedText: document.getElementById("ai-selected-text"),
+  aiSentenceText: document.getElementById("ai-sentence-text"),
+  btnEditLookupSent: document.getElementById("btn-edit-lookup-sent"),
+  aiEditBox: document.getElementById("ai-edit-box"),
+  aiEditInput: document.getElementById("ai-edit-input"),
+  btnSaveReask: document.getElementById("btn-save-reask"),
+  btnCancelReask: document.getElementById("btn-cancel-reask"),
+  aiAnswerMd: document.getElementById("ai-answer-md"),
+  btnReexplainAfter: document.getElementById("btn-reexplain-after"),
+  btnCopyAnswer: document.getElementById("btn-copy-answer"),
+  lookupsEmpty: document.getElementById("lookups-empty"),
+  lookupsList: document.getElementById("lookups-list"),
+  btnGenFinal: document.getElementById("btn-gen-final-summary"),
+  btnGenCheckpoint: document.getElementById("btn-gen-checkpoint-summary"),
+  btnCopySummary: document.getElementById("btn-copy-summary"),
+  btnDownloadSummary: document.getElementById("btn-download-summary"),
+  summaryProgress: document.getElementById("summary-progress"),
+  summaryEmpty: document.getElementById("summary-empty"),
+  summaryBody: document.getElementById("summary-body"),
+  // Modals
+  sessionsModal: document.getElementById("sessions-modal"),
+  sessionsList: document.getElementById("sessions-list"),
+  settingsModal: document.getElementById("settings-modal"),
+};
+
+function showAlert(msg) {
+  el.alertText.textContent = msg;
+  el.alertBanner.classList.remove("hidden");
+}
+
+function hideAlert() {
+  el.alertBanner.classList.add("hidden");
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === `tab-${tabName}`);
+  });
+}
+
+// --- Transcript Rendering & Windowed DOM (Supports 4+ Hours Smoothly) ---
+
+function createSegmentNode(seg) {
+  const row = document.createElement("div");
+  row.className = "segment-row";
+  row.dataset.segId = String(seg.id);
+  row.dataset.startSec = String(seg.start_sec || 0);
+
+  const displayText = seg.edited_text || seg.text || "";
+  const isEdited = Boolean(seg.edited_text && seg.edited_text !== seg.text);
+  const isBackfilled = seg.status === "backfilled";
+  const isRefined = seg.status === "refined";
+  const isSnapshot = Boolean(seg.image_relpath);
+  const isConflict = seg.status === "refine_conflict" && Boolean(seg.refined_candidate);
+  const isBusy = Boolean(state.proofreadStatus?.in_flight_ids?.includes(seg.id));
+  const isExpandedConflict = isConflict && state.expandedConflictIds.has(seg.id);
+  const rawTitle = seg.raw_text && seg.raw_text !== displayText ? `识别原文：${seg.raw_text}` : "";
+  const rubySource = !isEdited && seg.ruby_text ? seg.ruby_text : (seg.ruby_text || displayText);
+
+  let statusDotHtml = "";
+  if (isConflict) {
+    const tip = seg.refine_reason ? `待确认：${seg.refine_reason}（点击展开对照）` : "有改写建议待确认（点击展开对照）";
+    statusDotHtml = `<button class="seg-status-dot dot-pending btn-toggle-conflict" title="${escapeHtml(tip)}" aria-label="展开待确认建议"></button>`;
+  } else if (isRefined) {
+    statusDotHtml = `<button class="seg-status-dot btn-quick-revert-tip" title="${escapeHtml(rawTitle || "已由反重力实时纠正（点右侧「看原文」可还原）")}">✨</button>`;
+  } else if (isBusy) {
+    statusDotHtml = `<span class="seg-status-dot dot-busy" title="反重力实时校对与注音中…">⏱</span>`;
+  }
+
+  let snapHtml = "";
+  if (isSnapshot && state.session) {
+    const fname = seg.image_relpath.split("/").pop();
+    const qs = TOKEN ? `?token=${encodeURIComponent(TOKEN)}` : "";
+    const imgUrl = `/api/sessions/${state.session.id}/snapshots/${encodeURIComponent(fname)}${qs}`;
+    snapHtml = `
+      <div class="snapshot-card">
+        <img class="snapshot-thumb" src="${imgUrl}" alt="板书截图" />
+        <div class="snapshot-info">
+          <div class="snapshot-badge">📷 板书 / PPT 截图（已离线 OCR 提取热词）</div>
+          <div class="seg-text">${renderRubyHtml(rubySource, displayText)}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  row.innerHTML = `
+    <div class="seg-ts-col">
+      <button class="ts-btn mono" title="点击回听此处原声">${formatTs(seg.start_sec)}</button>
+      ${statusDotHtml}
+    </div>
+    <div class="seg-body">
+      ${isSnapshot ? snapHtml : `<div class="seg-text" ${rawTitle ? `title="${escapeHtml(rawTitle)}"` : ""}></div>`}
+      ${
+        isConflict
+          ? `<div class="refine-conflict-box ${isExpandedConflict ? "" : "hidden"}">
+               <div>🟠 <strong>待确认建议</strong>（${escapeHtml(seg.refine_reason || "已保留原句防误改")}）：<div class="conflict-cand seg-text"></div></div>
+               <div class="refine-conflict-actions">
+                 <button class="primary-btn small btn-accept-refine">采纳建议</button>
+                 <button class="ghost-btn small btn-keep-raw">保留原句</button>
+               </div>
+             </div>`
+          : ""
+      }
+      <div class="seg-meta-row">
+        <div class="seg-tags">
+          ${isEdited ? "<span>已校对</span>" : ""}
+          ${isRefined ? `<span title="${escapeHtml(rawTitle)}">✨ 已纠正</span>` : ""}
+          ${isConflict ? `<span class="btn-toggle-conflict-tag" style="cursor:pointer;color:#b45309">🟠 待确认</span>` : ""}
+          ${isBackfilled ? "<span>补转完成</span>" : ""}
+        </div>
+        <div class="seg-quick-actions">
+          <button class="seg-quick-btn" data-quick="sentence">解这句</button>
+          <button class="seg-quick-btn" data-quick="vocab">标假名</button>
+          ${!isSnapshot ? `<button class="seg-quick-btn" data-quick="edit">改错字</button>` : ""}
+          ${isRefined && seg.raw_text ? `<button class="seg-quick-btn" data-quick="revert">看原文</button>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+  if (!isSnapshot) {
+    row.querySelector(".seg-text").innerHTML = renderRubyHtml(rubySource, displayText);
+  } else {
+    const thumb = row.querySelector(".snapshot-thumb");
+    if (thumb) {
+      thumb.addEventListener("click", () => {
+        document.getElementById("lightbox-img").src = thumb.src;
+        document.getElementById("lightbox-caption").textContent = `板书截图 · ${formatTs(seg.start_sec)}`;
+        document.getElementById("image-lightbox").classList.remove("hidden");
+      });
+    }
+  }
+  if (isConflict) {
+    const candEl = row.querySelector(".conflict-cand");
+    candEl.innerHTML = renderRubyHtml(seg.refined_ruby_candidate, seg.refined_candidate);
+    const box = row.querySelector(".refine-conflict-box");
+    const toggleBox = () => {
+      const nowHidden = box.classList.toggle("hidden");
+      if (nowHidden) state.expandedConflictIds.delete(seg.id);
+      else state.expandedConflictIds.add(seg.id);
+    };
+    row.querySelector(".btn-toggle-conflict")?.addEventListener("click", toggleBox);
+    row.querySelector(".btn-toggle-conflict-tag")?.addEventListener("click", toggleBox);
+    row.querySelector(".btn-accept-refine").addEventListener("click", () => {
+      state.expandedConflictIds.delete(seg.id);
+      resolveRefine(seg.id, "accept");
+    });
+    row.querySelector(".btn-keep-raw").addEventListener("click", () => {
+      state.expandedConflictIds.delete(seg.id);
+      resolveRefine(seg.id, "dismiss");
+    });
+  }
+
+  row.querySelector(".ts-btn").addEventListener("click", () => {
+    playAudioAt(seg.start_sec);
+  });
+
+  row.querySelectorAll(".seg-quick-btn").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const act = btn.dataset.quick;
+      const curText = seg.edited_text || seg.text || "";
+      if (act === "edit") {
+        startInlineSegmentEdit(row, seg);
+      } else if (act === "revert") {
+        resolveRefine(seg.id, "revert");
+      } else {
+        triggerLookup({
+          segment_id: seg.id,
+          timestamp_sec: seg.start_sec,
+          selected_text: curText,
+          sentence_text: curText,
+          action: act,
+          question: "",
+        });
+      }
+    });
+  });
+
+  return row;
+}
+
+async function resolveRefine(segId, action) {
+  if (!state.session) return;
+  try {
+    const updated = await api(`/api/sessions/${state.session.id}/segments/${segId}/refine-action`, {
+      method: "POST",
+      body: { action },
+    });
+    applySegmentUpdate(updated);
+  } catch (err) {
+    showAlert(`操作失败：${err.message}`);
+  }
+}
+
+function startInlineSegmentEdit(row, seg) {
+  const textEl = row.querySelector(".seg-text");
+  const curText = seg.edited_text || seg.text || "";
+  const box = document.createElement("div");
+  box.className = "inline-edit-box";
+  box.innerHTML = `
+    <input type="text" value="${escapeHtml(curText)}" />
+    <button class="primary-btn small">保存</button>
+    <button class="ghost-btn small">取消</button>
+  `;
+  textEl.classList.add("hidden");
+  textEl.after(box);
+  const input = box.querySelector("input");
+  input.focus();
+
+  const cleanup = () => {
+    box.remove();
+    textEl.classList.remove("hidden");
+  };
+
+  box.querySelector(".ghost-btn").addEventListener("click", cleanup);
+  box.querySelector(".primary-btn").addEventListener("click", async () => {
+    const val = input.value.trim();
+    if (!val || !state.session) return cleanup();
+    try {
+      const updated = await api(`/api/sessions/${state.session.id}/segments/${seg.id}`, {
+        method: "PATCH",
+        body: { edited_text: val },
+      });
+      seg.edited_text = updated.edited_text;
+      seg.ruby_text = updated.ruby_text;
+      seg.version = updated.version;
+      textEl.innerHTML = renderRubyHtml(updated.ruby_text, updated.edited_text || updated.text);
+    } catch (err) {
+      showAlert(`修改失败：${err.message}`);
+    } finally {
+      cleanup();
+    }
+  });
+}
+
+function getFilteredSegments() {
+  const q = state.searchQuery.trim().toLowerCase();
+  if (!q) return state.segments;
+  return state.segments.filter((s) => (s.edited_text || s.text || "").toLowerCase().includes(q));
+}
+
+function renderTranscriptFull(scrollToBottom = false) {
+  const list = getFilteredSegments();
+  el.transcriptCount.textContent = `${state.segments.length} 句`;
+  el.transcriptEmpty.classList.toggle("hidden", state.segments.length > 0 || Boolean(state.draft?.text));
+
+  if (state.searchQuery.trim()) {
+    state.renderStartIndex = 0;
+  } else {
+    state.renderStartIndex = Math.max(0, list.length - MAX_VISIBLE_DOM);
+  }
+
+  el.loadOlderWrap.classList.toggle("hidden", state.renderStartIndex <= 0);
+  el.transcriptList.innerHTML = "";
+
+  const frag = document.createDocumentFragment();
+  for (let i = state.renderStartIndex; i < list.length; i++) {
+    frag.appendChild(createSegmentNode(list[i]));
+  }
+  el.transcriptList.appendChild(frag);
+  renderDraftDom();
+
+  if (scrollToBottom && state.autoFollow && !state.selectionFrozen) {
+    el.transcriptScroll.scrollTop = el.transcriptScroll.scrollHeight;
+  }
+}
+
+function appendSegmentLive(seg) {
+  // Deduplicate by id in case WebSocket replayed recent events after reconnect
+  if (state.segments.some((s) => s.id === seg.id)) {
+    applySegmentUpdate(seg);
+    return;
+  }
+  state.segments.push(seg);
+  el.transcriptCount.textContent = `${state.segments.length} 句`;
+  el.transcriptEmpty.classList.add("hidden");
+
+  // If user is selecting text or froze selection, queue DOM update to guarantee zero jump
+  if (state.selectionFrozen || state.isMouseSelecting) {
+    state.pendingSegments.push(seg);
+    state.pendingNewCount += 1;
+    updateBackLiveButton();
+    return;
+  }
+
+  if (state.searchQuery.trim()) {
+    if ((seg.edited_text || seg.text || "").toLowerCase().includes(state.searchQuery.trim().toLowerCase())) {
+      el.transcriptList.appendChild(createSegmentNode(seg));
+    }
+    return;
+  }
+
+  el.transcriptList.appendChild(createSegmentNode(seg));
+  // Trim top DOM nodes only when auto-following so 4-hour sessions stay light
+  if (state.autoFollow && el.transcriptList.children.length > MAX_VISIBLE_DOM) {
+    while (el.transcriptList.children.length > MAX_VISIBLE_DOM) {
+      el.transcriptList.firstElementChild.remove();
+      state.renderStartIndex += 1;
+    }
+    el.loadOlderWrap.classList.toggle("hidden", state.renderStartIndex <= 0);
+  }
+
+  if (state.autoFollow) {
+    el.transcriptScroll.scrollTop = el.transcriptScroll.scrollHeight;
+  } else {
+    state.pendingNewCount += 1;
+    updateBackLiveButton();
+  }
+}
+
+function updateDraftLive(draft) {
+  state.draft = draft;
+  if (state.selectionFrozen || state.isMouseSelecting) {
+    state.pendingDraft = draft;
+    return;
+  }
+  renderDraftDom();
+  if (state.autoFollow) {
+    el.transcriptScroll.scrollTop = el.transcriptScroll.scrollHeight;
+  }
+}
+
+function renderDraftDom() {
+  const d = state.draft;
+  if (!d || !d.text || !d.text.trim()) {
+    el.draftRow.classList.add("hidden");
+    return;
+  }
+  el.transcriptEmpty.classList.add("hidden");
+  el.draftRow.classList.remove("hidden");
+  el.draftTsText.textContent = formatTs(d.start_sec || 0);
+  el.draftRow.dataset.startSec = String(d.start_sec || 0);
+  el.draftText.innerHTML = renderRubyHtml(d.ruby_text, d.text);
+}
+
+function flushFrozenQueue() {
+  if (state.pendingSegments.length > 0) {
+    const queued = state.pendingSegments.splice(0);
+    for (const seg of queued) {
+      if (!state.searchQuery.trim() || (seg.edited_text || seg.text || "").toLowerCase().includes(state.searchQuery.trim().toLowerCase())) {
+        el.transcriptList.appendChild(createSegmentNode(seg));
+      }
+    }
+  }
+  if (state.pendingDraft !== null) {
+    state.draft = state.pendingDraft;
+    state.pendingDraft = null;
+    renderDraftDom();
+  }
+  if (state.autoFollow) {
+    while (el.transcriptList.children.length > MAX_VISIBLE_DOM) {
+      el.transcriptList.firstElementChild.remove();
+      state.renderStartIndex += 1;
+    }
+    el.loadOlderWrap.classList.toggle("hidden", state.renderStartIndex <= 0);
+    el.transcriptScroll.scrollTop = el.transcriptScroll.scrollHeight;
+    state.pendingNewCount = 0;
+  }
+  updateBackLiveButton();
+}
+
+function setSelectionFrozen(frozen) {
+  if (state.selectionFrozen === frozen) return;
+  state.selectionFrozen = frozen;
+  el.freezeBadge.classList.toggle("hidden", !frozen && state.autoFollow);
+  if (!frozen) {
+    flushFrozenQueue();
+  }
+}
+
+function updateBackLiveButton() {
+  const show = !state.autoFollow || state.selectionFrozen || state.pendingNewCount > 0;
+  el.btnBackLive.classList.toggle("hidden", !show);
+  el.freezeBadge.classList.toggle("hidden", state.autoFollow && !state.selectionFrozen);
+  el.pendingNewCount.textContent = state.pendingNewCount > 0 ? `(+${state.pendingNewCount})` : "";
+}
+
+// --- Scroll & Selection Freeze Listeners ---
+
+el.transcriptScroll.addEventListener("scroll", () => {
+  const sc = el.transcriptScroll;
+  const distFromBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+  const atBottom = distFromBottom < 48;
+  if (!atBottom && state.autoFollow) {
+    state.autoFollow = false;
+    updateBackLiveButton();
+  } else if (atBottom && !state.autoFollow && !state.selectionFrozen) {
+    state.autoFollow = true;
+    state.pendingNewCount = 0;
+    updateBackLiveButton();
+  }
+});
+
+el.transcriptScroll.addEventListener("mousedown", () => {
+  state.isMouseSelecting = true;
+  setSelectionFrozen(true);
+});
+
+document.addEventListener("mouseup", (ev) => {
+  if (!state.isMouseSelecting) return;
+  state.isMouseSelecting = false;
+  // Wait a tick for browser selection range to settle
+  setTimeout(() => handleSelectionEnd(ev), 10);
+});
+
+// Touch / Apple Pencil selection support for iPad Safari
+let touchSelTimer = null;
+el.transcriptScroll.addEventListener("touchstart", () => {
+  if (touchSelTimer) clearTimeout(touchSelTimer);
+}, { passive: true });
+
+document.addEventListener("selectionchange", () => {
+  if (!IS_IPAD_MODE && state.isMouseSelecting) return;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.toString().trim()) return;
+  let node = sel.anchorNode;
+  if (node && node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+  if (!node || !el.transcriptScroll.contains(node)) return;
+  setSelectionFrozen(true);
+  if (touchSelTimer) clearTimeout(touchSelTimer);
+  touchSelTimer = setTimeout(() => handleSelectionEnd(), 240);
+});
+
+document.addEventListener("mousedown", (ev) => {
+  if (!el.popover.contains(ev.target) && !el.transcriptScroll.contains(ev.target)) {
+    hideSelectionPopover();
+    setSelectionFrozen(false);
+  }
+});
+
+function getPlainSelectionText(sel) {
+  if (!sel || sel.rangeCount === 0) return "";
+  const frag = sel.getRangeAt(0).cloneContents();
+  frag.querySelectorAll("rt, rp").forEach((n) => n.remove());
+  return (frag.textContent || "").trim();
+}
+
+el.transcriptScroll.addEventListener("copy", (ev) => {
+  const sel = window.getSelection();
+  const clean = getPlainSelectionText(sel);
+  if (clean && ev.clipboardData) {
+    ev.clipboardData.setData("text/plain", clean);
+    ev.preventDefault();
+  }
+});
+
+function handleSelectionEnd() {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) {
+    hideSelectionPopover();
+    setSelectionFrozen(false);
+    return;
+  }
+  const selectedText = getPlainSelectionText(sel);
+  if (!selectedText) {
+    hideSelectionPopover();
+    setSelectionFrozen(false);
+    return;
+  }
+
+  let anchorNode = sel.anchorNode;
+  if (anchorNode && anchorNode.nodeType === Node.TEXT_NODE) {
+    anchorNode = anchorNode.parentElement;
+  }
+  const segRow = anchorNode && anchorNode.closest ? anchorNode.closest(".segment-row") : null;
+  if (!segRow || !el.transcriptScroll.contains(segRow)) {
+    hideSelectionPopover();
+    setSelectionFrozen(false);
+    return;
+  }
+
+  const isDraft = segRow.dataset.isDraft === "true";
+  const segmentId = isDraft ? null : Number(segRow.dataset.segId);
+  const timestampSec = Number(segRow.dataset.startSec || 0);
+  let sentenceText = selectedText;
+  if (isDraft) {
+    sentenceText = (state.draft?.text || selectedText).trim();
+  } else {
+    const segObj = state.segments.find((s) => s.id === segmentId);
+    sentenceText = (segObj?.edited_text || segObj?.text || selectedText).trim();
+  }
+
+  state.selectionSnapshot = {
+    segment_id: segmentId,
+    timestamp_sec: timestampSec,
+    selected_text: selectedText,
+    sentence_text: sentenceText,
+  };
+
+  // Position popover safely near selection rect
+  const range = sel.getRangeAt(0);
+  const rect = range.getBoundingClientRect();
+  el.popoverAskRow.classList.add("hidden");
+  el.popoverAskInput.value = "";
+  el.popover.classList.remove("hidden");
+
+  const popRect = el.popover.getBoundingClientRect();
+  let top = rect.top - popRect.height - 8;
+  if (top < 54) top = rect.bottom + 8;
+  let left = rect.left + rect.width / 2 - popRect.width / 2;
+  left = Math.max(12, Math.min(window.innerWidth - popRect.width - 12, left));
+  el.popover.style.top = `${top}px`;
+  el.popover.style.left = `${left}px`;
+}
+
+function hideSelectionPopover() {
+  el.popover.classList.add("hidden");
+  el.popoverAskRow.classList.add("hidden");
+}
+
+el.btnBackLive.addEventListener("click", () => {
+  hideSelectionPopover();
+  const sel = window.getSelection();
+  if (sel) sel.removeAllRanges();
+  state.autoFollow = true;
+  state.pendingNewCount = 0;
+  setSelectionFrozen(false);
+  flushFrozenQueue();
+  el.transcriptScroll.scrollTop = el.transcriptScroll.scrollHeight;
+  updateBackLiveButton();
+});
+
+el.btnLoadOlder.addEventListener("click", () => {
+  const list = getFilteredSegments();
+  const prevHeight = el.transcriptScroll.scrollHeight;
+  const newStart = Math.max(0, state.renderStartIndex - 150);
+  const frag = document.createDocumentFragment();
+  for (let i = newStart; i < state.renderStartIndex; i++) {
+    frag.appendChild(createSegmentNode(list[i]));
+  }
+  el.transcriptList.prepend(frag);
+  state.renderStartIndex = newStart;
+  el.loadOlderWrap.classList.toggle("hidden", state.renderStartIndex <= 0);
+  el.transcriptScroll.scrollTop += el.transcriptScroll.scrollHeight - prevHeight;
+});
+
+el.searchInput.addEventListener("input", () => {
+  state.searchQuery = el.searchInput.value;
+  renderTranscriptFull(false);
+});
+
+// Popover Action Buttons
+el.popover.querySelectorAll(".pop-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const action = btn.dataset.action;
+    if (!state.selectionSnapshot) return;
+    if (action === "ask") {
+      el.popoverAskRow.classList.remove("hidden");
+      el.popoverAskInput.focus();
+      return;
+    }
+    const snap = { ...state.selectionSnapshot, action, question: "" };
+    hideSelectionPopover();
+    setSelectionFrozen(false);
+    triggerLookup(snap);
+  });
+});
+
+function submitFreeAsk() {
+  const q = el.popoverAskInput.value.trim();
+  if (!q || !state.selectionSnapshot) return;
+  const snap = { ...state.selectionSnapshot, action: "ask", question: q };
+  hideSelectionPopover();
+  setSelectionFrozen(false);
+  triggerLookup(snap);
+}
+
+el.popoverAskSend.addEventListener("click", submitFreeAsk);
+el.popoverAskInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") submitFreeAsk();
+});
+
+// --- Lookups (AI Explanations & Notebook) ---
+
+const ACTION_NAMES = {
+  vocab: "查词 & 标假名",
+  grammar: "语法拆解",
+  context: "结合上下文",
+  sentence: "整句精讲",
+  ask: "自由追问",
+};
+
+function getContextScope() {
+  return document.getElementById("ai-context-scope")?.value || "standard";
+}
+
+async function triggerLookup(payload) {
+  if (!state.session) {
+    showAlert("请先点击「开始上课」或载入示例片段后再查词。");
+    return;
+  }
+  switchTab("ai");
+  try {
+    const lookup = await api(`/api/sessions/${state.session.id}/lookups`, {
+      method: "POST",
+      body: { scope: getContextScope(), ...payload },
+    });
+    upsertLookup(lookup);
+    selectLookup(lookup.id);
+  } catch (err) {
+    showAlert(`发起查词失败：${err.message}`);
+  }
+}
+
+function upsertLookup(item) {
+  const idx = state.lookups.findIndex((x) => x.id === item.id);
+  if (idx >= 0) {
+    state.lookups[idx] = { ...state.lookups[idx], ...item };
+  } else {
+    state.lookups.unshift(item);
+  }
+  renderLookupsList();
+  if (state.activeLookupId === item.id) {
+    renderActiveLookup();
+  }
+}
+
+function selectLookup(id) {
+  state.activeLookupId = id;
+  renderActiveLookup();
+}
+
+function renderActiveLookup() {
+  const item = state.lookups.find((x) => x.id === state.activeLookupId);
+  if (!item) {
+    el.aiEmpty.classList.remove("hidden");
+    el.aiDetail.classList.add("hidden");
+    return;
+  }
+  el.aiEmpty.classList.add("hidden");
+  el.aiDetail.classList.remove("hidden");
+  el.aiTsBtn.textContent = `▶ ${formatTs(item.timestamp_sec)}`;
+  el.aiTsBtn.onclick = () => playAudioAt(item.timestamp_sec);
+  el.aiActionTag.textContent = ACTION_NAMES[item.action] || item.action;
+  el.aiModelTag.textContent = item.provider ? `${item.provider}${item.model ? " · " + item.model : ""}` : "";
+  el.aiStatusTag.textContent =
+    item.status === "streaming"
+      ? "生成中…"
+      : item.status === "pending"
+      ? "等待回复…"
+      : item.status === "error"
+      ? `出错：${item.error_msg || ""}`
+      : "已保存";
+  el.aiSelectedText.textContent = item.selected_text;
+  el.aiSentenceText.textContent = item.sentence_text;
+  el.aiEditInput.value = item.sentence_text;
+  const updBadge = document.getElementById("ai-updated-badge");
+  if (updBadge) {
+    const linkedSeg = item.segment_id != null ? state.segments.find((s) => s.id === item.segment_id) : null;
+    const isUpdated = Boolean(linkedSeg && item.segment_version && Number(linkedSeg.version || 1) > Number(item.segment_version));
+    updBadge.classList.toggle("hidden", !isUpdated);
+  }
+
+  if (item.answer_md) {
+    el.aiAnswerMd.innerHTML = renderMarkdown(item.answer_md);
+  } else if (item.status === "error") {
+    el.aiAnswerMd.innerHTML = `<p style="color:var(--danger)">${escapeHtml(item.error_msg || "请求失败，请检查模型设置或网络连接。已保留在疑难本中，可稍后重试。")}</p>`;
+  } else {
+    el.aiAnswerMd.innerHTML = `<p class="muted-hint">正在结合课堂前后语境生成讲解…</p>`;
+  }
+  bindTimestampLinks(el.aiAnswerMd);
+}
+
+function renderLookupsList() {
+  el.lookupCountBadge.textContent = String(state.lookups.length);
+  el.lookupsEmpty.classList.toggle("hidden", state.lookups.length > 0);
+  const failedCount = state.lookups.filter((x) => x.status === "error" || x.status === "pending").length;
+  const tb = document.getElementById("lookups-toolbar");
+  if (tb) {
+    tb.classList.toggle("hidden", failedCount === 0);
+    const hint = document.getElementById("lookups-failed-hint");
+    if (hint) hint.textContent = `有 ${failedCount} 条待补答/出错记录（恢复网络或切换模型后可一键续答）`;
+  }
+  el.lookupsList.innerHTML = "";
+  for (const item of state.lookups) {
+    const card = document.createElement("div");
+    card.className = "lookup-item";
+    const statusBadge = item.status === "error" ? " · 待重试" : item.status === "streaming" ? " · 生成中" : "";
+    card.innerHTML = `
+      <div class="lookup-item-head">
+        <span class="lookup-item-sel">${escapeHtml(item.selected_text)}<small class="muted-tag">${statusBadge}</small></span>
+        <button class="ts-btn mono">${formatTs(item.timestamp_sec)}</button>
+      </div>
+      <div class="lookup-item-preview">${escapeHtml(item.answer_md || item.error_msg || item.sentence_text)}</div>
+    `;
+    card.querySelector(".ts-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      playAudioAt(item.timestamp_sec);
+    });
+    card.addEventListener("click", () => {
+      selectLookup(item.id);
+      switchTab("ai");
+    });
+    el.lookupsList.appendChild(card);
+  }
+}
+
+el.btnEditLookupSent.addEventListener("click", () => {
+  el.aiEditBox.classList.toggle("hidden");
+  el.aiEditInput.focus();
+});
+
+el.btnCancelReask.addEventListener("click", () => {
+  el.aiEditBox.classList.add("hidden");
+});
+
+el.btnSaveReask.addEventListener("click", async () => {
+  if (!state.session || !state.activeLookupId) return;
+  const fixed = el.aiEditInput.value.trim();
+  if (!fixed) return;
+  el.aiEditBox.classList.add("hidden");
+  try {
+    const updated = await api(`/api/sessions/${state.session.id}/lookups/${state.activeLookupId}/retry`, {
+      method: "POST",
+      body: { sentence_text: fixed, refresh_context: true, scope: getContextScope() },
+    });
+    upsertLookup(updated);
+  } catch (err) {
+    showAlert(`重问失败：${err.message}`);
+  }
+});
+
+el.btnReexplainAfter.addEventListener("click", async () => {
+  if (!state.session || !state.activeLookupId) return;
+  try {
+    const updated = await api(`/api/sessions/${state.session.id}/lookups/${state.activeLookupId}/retry`, {
+      method: "POST",
+      body: { refresh_context: true, scope: getContextScope() },
+    });
+    upsertLookup(updated);
+  } catch (err) {
+    showAlert(`重新解释失败：${err.message}`);
+  }
+});
+
+async function submitFollowupQuestion() {
+  if (!state.session || !state.activeLookupId) return;
+  const inp = document.getElementById("ai-followup-input");
+  const q = inp.value.trim();
+  if (!q) return;
+  inp.value = "";
+  try {
+    const updated = await api(`/api/sessions/${state.session.id}/lookups/${state.activeLookupId}/followup`, {
+      method: "POST",
+      body: { question: q, scope: getContextScope() },
+    });
+    upsertLookup(updated);
+    el.aiAnswerMd.scrollTop = el.aiAnswerMd.scrollHeight;
+  } catch (err) {
+    showAlert(`继续追问失败：${err.message}`);
+  }
+}
+
+document.getElementById("btn-ai-followup-send")?.addEventListener("click", submitFollowupQuestion);
+document.getElementById("ai-followup-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") submitFollowupQuestion();
+});
+
+function submitWholeClassAsk() {
+  const inp = document.getElementById("class-ask-input");
+  const q = inp.value.trim();
+  if (!q) return;
+  if (!state.session) {
+    showAlert("请先点击「开始上课」或打开一节历史课程后再提问。");
+    return;
+  }
+  inp.value = "";
+  const latestSeg = state.segments[state.segments.length - 1];
+  const scopeVal = getContextScope();
+  triggerLookup({
+    segment_id: latestSeg ? latestSeg.id : null,
+    timestamp_sec: latestSeg ? latestSeg.start_sec : 0,
+    selected_text: q.length > 24 ? q.slice(0, 24) + "…" : q,
+    sentence_text: latestSeg ? (latestSeg.edited_text || latestSeg.text) : "（当前课堂）",
+    action: "ask",
+    question: q,
+    scope: scopeVal === "compact" ? "wide" : scopeVal,
+  });
+}
+
+document.getElementById("btn-class-ask-send")?.addEventListener("click", submitWholeClassAsk);
+document.getElementById("class-ask-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") submitWholeClassAsk();
+});
+
+document.getElementById("btn-retry-failed-lookups")?.addEventListener("click", async () => {
+  if (!state.session) return;
+  try {
+    const res = await api(`/api/sessions/${state.session.id}/lookups/retry-failed`, { method: "POST" });
+    for (const item of res.lookups || []) upsertLookup(item);
+  } catch (err) {
+    showAlert(`批量补答失败：${err.message}`);
+  }
+});
+
+el.btnCopyAnswer.addEventListener("click", async () => {
+  const item = state.lookups.find((x) => x.id === state.activeLookupId);
+  if (!item || !item.answer_md) return;
+  await copyTextSafe(item.answer_md);
+  el.btnCopyAnswer.textContent = "已复制";
+  setTimeout(() => (el.btnCopyAnswer.textContent = "复制讲解"), 1200);
+});
+
+// --- Audio Playback ---
+
+function playAudioAt(sec) {
+  if (!state.session) return;
+  if (state.recording && !state.playbackHeadphoneConfirmed) {
+    const ok = window.confirm(
+      "当前正在录课：若未佩戴耳机，扬声器外放会打扰课堂且被麦克风重录进字幕。\n\n请确认已佩戴耳机后再回听？"
+    );
+    if (!ok) return;
+    state.playbackHeadphoneConfirmed = true;
+  }
+  const s = Math.max(0, Number(sec) || 0);
+  el.audioBar.classList.remove("hidden");
+  el.audioBarLabel.textContent = formatTs(s);
+  const qs = new URLSearchParams({
+    start_sec: String(s),
+    duration_sec: "20",
+    pre_roll_sec: "1.5",
+  });
+  if (TOKEN) qs.set("token", TOKEN);
+  el.audioPlayer.src = `/api/sessions/${state.session.id}/audio/clip?${qs.toString()}`;
+  el.audioPlayer.play().catch(() => {});
+}
+
+el.btnCloseAudio.addEventListener("click", () => {
+  el.audioPlayer.pause();
+  el.audioBar.classList.add("hidden");
+});
+
+function bindTimestampLinks(container) {
+  container.querySelectorAll(".md-ts-link").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      playAudioAt(parseTsToSec(btn.dataset.ts));
+    });
+  });
+}
+
+// --- Summaries ---
+
+async function requestSummary(kind) {
+  if (!state.session) return;
+  switchTab("summary");
+  el.summaryProgress.textContent = kind === "checkpoint" ? "正在生成阶段小结…" : "正在补齐尾段并生成完整日语笔记…";
+  el.summaryProgress.classList.remove("hidden");
+  try {
+    const sum = await api(`/api/sessions/${state.session.id}/summaries`, {
+      method: "POST",
+      body: { kind },
+    });
+    state.activeSummary = sum;
+    renderSummary();
+  } catch (err) {
+    el.summaryProgress.textContent = `生成失败：${err.message}`;
+  }
+}
+
+function renderSummary() {
+  const sum = state.activeSummary;
+  if (!sum) {
+    el.summaryEmpty.classList.remove("hidden");
+    el.summaryBody.classList.add("hidden");
+    el.btnCopySummary.disabled = true;
+    el.btnDownloadSummary.disabled = true;
+    return;
+  }
+  const hasMd = Boolean(sum.markdown && sum.markdown.trim());
+  el.summaryEmpty.classList.toggle("hidden", hasMd);
+  el.summaryBody.classList.toggle("hidden", !hasMd);
+  el.btnCopySummary.disabled = !hasMd;
+  el.btnDownloadSummary.disabled = !hasMd;
+  if (hasMd) {
+    el.summaryBody.innerHTML = renderMarkdown(sum.markdown);
+    bindTimestampLinks(el.summaryBody);
+  }
+  if (sum.status === "done") {
+    el.summaryProgress.classList.add("hidden");
+  } else if (sum.status === "error") {
+    el.summaryProgress.textContent = `生成中断：${sum.error_msg || "未知错误"}（已完成的分段已缓存，可重新点击继续）`;
+    el.summaryProgress.classList.remove("hidden");
+  }
+}
+
+el.btnGenFinal.addEventListener("click", () => requestSummary("final"));
+el.btnGenCheckpoint.addEventListener("click", () => requestSummary("checkpoint"));
+el.btnCheckpoint.addEventListener("click", () => requestSummary("checkpoint"));
+
+el.btnCopySummary.addEventListener("click", async () => {
+  if (!state.activeSummary?.markdown) return;
+  await copyTextSafe(state.activeSummary.markdown);
+  el.btnCopySummary.textContent = "已复制";
+  setTimeout(() => (el.btnCopySummary.textContent = "复制 Markdown"), 1200);
+});
+
+el.btnDownloadSummary.addEventListener("click", () => {
+  if (!state.activeSummary?.markdown) return;
+  const filename = `${(state.session?.title || "日语课堂笔记").replace(/[\\/:*?"<>|]/g, "_")}.md`;
+  if (postNative("saveMarkdown", { filename, content: state.activeSummary.markdown })) {
+    return;
+  }
+  const blob = new Blob([state.activeSummary.markdown], { type: "text/markdown;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+});
+
+// --- Recording Lifecycle & Lesson Naming ---
+
+let lessonModalMode = "start"; // "start" | "rename"
+let lessonRenameTargetId = null;
+let archiveTargetSession = null;
+let cachedSessionsList = [];
+
+function updateLessonPreview() {
+  const numRaw = document.getElementById("lesson-num-input").value.trim();
+  const topic = document.getElementById("lesson-topic-input").value.trim();
+  const num = numRaw ? Number(numRaw) : null;
+  const dateStr = new Date().toISOString().slice(0, 10);
+
+  let title = "";
+  if (num && num > 0) {
+    title = topic ? `第${num}课 · ${topic}` : `第${num}课`;
+  } else if (topic) {
+    title = topic;
+  } else {
+    title = `日语课 ${dateStr}`;
+  }
+
+  const parts = [];
+  if (num && num > 0) parts.push(`第${String(num).padStart(3, "0")}课`);
+  if (topic) parts.push(topic.replace(/[\\/:*?"<>|\s]+/g, "_"));
+  else if (!parts.length) parts.push("日语课");
+  parts.push(dateStr);
+
+  document.getElementById("lesson-preview-title").textContent = title;
+  document.getElementById("lesson-preview-folder").textContent = parts.join("_");
+}
+
+document.getElementById("lesson-num-input")?.addEventListener("input", updateLessonPreview);
+document.getElementById("lesson-topic-input")?.addEventListener("input", updateLessonPreview);
+
+async function openStartLessonModal() {
+  lessonModalMode = "start";
+  lessonRenameTargetId = null;
+  document.getElementById("lesson-modal-title").textContent = "开始新课程 · 命名（按回车立即开录）";
+  document.getElementById("btn-lesson-confirm").textContent = "立即开始上课";
+  try {
+    const sug = await api("/api/session/next-suggestion");
+    document.getElementById("lesson-num-input").value = sug.lesson_num ?? "";
+    document.getElementById("lesson-topic-input").value = sug.topic || "";
+  } catch {
+    document.getElementById("lesson-num-input").value = "";
+    document.getElementById("lesson-topic-input").value = "";
+  }
+  updateLessonPreview();
+  document.getElementById("lesson-modal").classList.remove("hidden");
+  document.getElementById("lesson-topic-input").focus();
+}
+
+function openRenameLessonModal(sessionObj) {
+  if (!sessionObj) return;
+  lessonModalMode = "rename";
+  lessonRenameTargetId = sessionObj.id;
+  document.getElementById("lesson-modal-title").textContent = "重命名课程";
+  document.getElementById("btn-lesson-confirm").textContent = "保存新名称";
+  document.getElementById("lesson-num-input").value = sessionObj.lesson_num ?? "";
+  document.getElementById("lesson-topic-input").value = sessionObj.topic || "";
+  updateLessonPreview();
+  document.getElementById("lesson-modal").classList.remove("hidden");
+  document.getElementById("lesson-topic-input").focus();
+}
+
+async function confirmLessonModal() {
+  const numRaw = document.getElementById("lesson-num-input").value.trim();
+  const lesson_num = numRaw ? Number(numRaw) : null;
+  const topic = document.getElementById("lesson-topic-input").value.trim();
+  const btn = document.getElementById("btn-lesson-confirm");
+  btn.disabled = true;
+  try {
+    if (lessonModalMode === "start") {
+      document.getElementById("lesson-modal").classList.add("hidden");
+      const res = await api("/api/session/start", {
+        method: "POST",
+        body: { lesson_num, topic },
+      });
+      await loadSession(res.session.id);
+      state.recording = true;
+      state.playbackHeadphoneConfirmed = false;
+      updateRecordingButtons();
+    } else if (lessonRenameTargetId) {
+      const res = await api(`/api/sessions/${lessonRenameTargetId}`, {
+        method: "PATCH",
+        body: { lesson_num, topic },
+      });
+      document.getElementById("lesson-modal").classList.add("hidden");
+      if (state.session && state.session.id === lessonRenameTargetId) {
+        state.session = res.session;
+        el.sessionTitle.textContent = `${state.session.title} ✏️`;
+      }
+      if (!el.sessionsModal.classList.contains("hidden")) {
+        openSessionsModal();
+      }
+    }
+  } catch (err) {
+    showAlert(`操作失败：${err.message}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById("btn-lesson-confirm")?.addEventListener("click", confirmLessonModal);
+document.getElementById("lesson-topic-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") confirmLessonModal();
+});
+document.getElementById("lesson-num-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") confirmLessonModal();
+});
+
+el.sessionTitle.addEventListener("click", () => {
+  if (state.session) openRenameLessonModal(state.session);
+});
+
+async function stopRecordingFlow(generateSummary) {
+  el.btnStartStop.disabled = true;
+  if (el.btnStopOnly) el.btnStopOnly.disabled = true;
+  try {
+    await api("/api/session/stop", { method: "POST", body: { generate_summary: Boolean(generateSummary) } });
+    state.recording = false;
+    if (state.session) {
+      const refreshed = await api(`/api/sessions/${state.session.id}`);
+      state.session = refreshed.session;
+      if (refreshed.proofread) renderProofreadBar(refreshed.proofread);
+    }
+    updateRecordingButtons();
+    if (generateSummary) switchTab("summary");
+  } catch (err) {
+    showAlert(`停止课程失败：${err.message}`);
+  } finally {
+    el.btnStartStop.disabled = false;
+    if (el.btnStopOnly) el.btnStopOnly.disabled = false;
+  }
+}
+
+el.btnStartStop.addEventListener("click", async () => {
+  if (!state.recording) {
+    await openStartLessonModal();
+    return;
+  }
+  await stopRecordingFlow(true);
+});
+
+el.btnStopOnly?.addEventListener("click", async () => {
+  if (!state.recording) return;
+  await stopRecordingFlow(false);
+});
+
+function updateRecordingButtons() {
+  if (state.recording) {
+    el.btnStartStop.textContent = "结束课程并总结";
+    el.btnStartStop.classList.add("danger");
+    el.btnStopOnly?.classList.remove("hidden");
+    el.btnCheckpoint.disabled = false;
+    el.btnArchiveGdrive.disabled = true;
+    el.recDot.className = "dot dot-rec";
+  } else {
+    el.btnStartStop.textContent = "开始上课";
+    el.btnStartStop.classList.remove("danger");
+    el.btnStopOnly?.classList.add("hidden");
+    el.btnCheckpoint.disabled = !state.session;
+    el.btnArchiveGdrive.disabled = !state.session;
+    el.recDot.className = "dot dot-idle";
+  }
+}
+
+// --- Archive to Google Drive & Free Local Audio ---
+
+async function openArchiveModal(sessionObj) {
+  const target = sessionObj || state.session;
+  if (!target) return;
+  archiveTargetSession = target;
+  document.getElementById("archive-session-title").textContent = target.title;
+  document.getElementById("archive-status-msg").textContent = "";
+  const openBtn = document.getElementById("btn-open-cloud-folder");
+  openBtn.classList.toggle("hidden", !target.cloud_archive_path);
+  const mb = Number(target.audio_size_mb || 0);
+  const estM4a = (mb / 5.5).toFixed(1);
+  document.getElementById("archive-audio-size").textContent =
+    mb > 0
+      ? `${mb.toFixed(1)} MB（压缩为 .m4a 后预计仅约 ${estM4a} MB）`
+      : target.local_audio_cleared
+      ? "本地 WAV 已释放（仅保留文字笔记）"
+      : "暂无录音音频（将仅归档文字笔记与讲义）";
+
+  try {
+    const sug = await api("/api/session/next-suggestion");
+    const root = sug.google_drive_dir || "未检测到 Google Drive 桌面盘（请在模型设置中指定目录）";
+    document.getElementById("archive-target-path").textContent = `${root}/${target.archive_folder_name || target.title}`;
+  } catch {
+    document.getElementById("archive-target-path").textContent = target.archive_folder_name || target.title;
+  }
+  document.getElementById("archive-modal").classList.remove("hidden");
+}
+
+el.btnArchiveGdrive.addEventListener("click", () => openArchiveModal(state.session));
+
+document.getElementById("btn-confirm-archive")?.addEventListener("click", async () => {
+  if (!archiveTargetSession) return;
+  const btn = document.getElementById("btn-confirm-archive");
+  const statusEl = document.getElementById("archive-status-msg");
+  const delLocal = document.getElementById("archive-delete-local").checked;
+  btn.disabled = true;
+  statusEl.textContent = "正在压缩音频（.m4a）并写入 Google Drive 归档目录，请稍候…";
+  try {
+    const res = await api(`/api/sessions/${archiveTargetSession.id}/archive-gdrive`, {
+      method: "POST",
+      body: { delete_local_audio: delLocal },
+    });
+    archiveTargetSession = res.session;
+    if (state.session && state.session.id === res.session.id) {
+      state.session = res.session;
+    }
+    const freedNote = res.freed_local_mb > 0 ? `，已释放本地 ${res.freed_local_mb} MB 空间` : "";
+    const m4aNote = res.compressed_m4a_mb > 0 ? `（录音已从 ${res.orig_audio_mb} MB 压缩至 ${res.compressed_m4a_mb} MB .m4a）` : "";
+    statusEl.textContent = `✅ 已归档 ${res.uploaded_files.length} 个文件至 Google Drive${m4aNote}${freedNote}！Google Drive 客户端将自动同步到云端。`;
+    document.getElementById("btn-open-cloud-folder").classList.remove("hidden");
+    if (!el.sessionsModal.classList.contains("hidden")) {
+      openSessionsModal();
+    }
+  } catch (err) {
+    statusEl.textContent = `❌ 归档失败：${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("btn-open-cloud-folder")?.addEventListener("click", async () => {
+  if (!archiveTargetSession) return;
+  if (archiveTargetSession.cloud_archive_path && postNative("openInFinder", { path: archiveTargetSession.cloud_archive_path })) {
+    return;
+  }
+  await api(`/api/sessions/${archiveTargetSession.id}/open-finder?target=cloud`, { method: "POST" }).catch(() => {});
+});
+
+// --- Demo Seed ---
+document.getElementById("btn-demo-seed").addEventListener("click", async () => {
+  try {
+    const res = await api("/api/session/demo", { method: "POST" });
+    await loadSession(res.session.id);
+  } catch (err) {
+    showAlert(`载入示例失败：${err.message}`);
+  }
+});
+
+document.getElementById("btn-open-settings-empty").addEventListener("click", () => openSettingsModal());
+
+// --- Sessions List ---
+
+function renderSessionsList(query = "") {
+  const q = query.trim().toLowerCase();
+  const filtered = q
+    ? cachedSessionsList.filter(
+        (s) =>
+          (s.title || "").toLowerCase().includes(q) ||
+          (s.topic || "").toLowerCase().includes(q) ||
+          (s.archive_folder_name || "").toLowerCase().includes(q)
+      )
+    : cachedSessionsList;
+
+  const totalMb = cachedSessionsList.reduce((acc, s) => acc + Number(s.audio_size_mb || 0), 0);
+  const totalEl = document.getElementById("sessions-storage-total");
+  if (totalEl) totalEl.textContent = `本机录音合计占用 ${totalMb.toFixed(1)} MB`;
+
+  el.sessionsList.innerHTML = "";
+  if (!filtered.length) {
+    el.sessionsList.innerHTML = `<div class="empty-state compact"><p>没有匹配的历史课程</p></div>`;
+    return;
+  }
+  for (const s of filtered) {
+    const row = document.createElement("div");
+    row.className = "session-item";
+    const storageTag =
+      Number(s.audio_size_mb || 0) > 0
+        ? `本地录音 ${s.audio_size_mb} MB`
+        : s.cloud_archive_path
+        ? "仅留笔记 · ☁️ 已存云盘"
+        : "仅文字记录";
+    const cloudBadge = s.cloud_archive_path ? " · ☁️ Google Drive" : "";
+    row.innerHTML = `
+      <div>
+        <div class="session-item-title">${escapeHtml(s.title)}</div>
+        <div class="session-item-meta">${formatTs(s.duration_sec)} · ${s.segment_count} 句 · ${s.lookup_count} 条疑难 · ${storageTag}${cloudBadge}</div>
+      </div>
+      <div class="session-item-actions">
+        <button class="ghost-btn small btn-ses-rename" title="重命名课程">✏️</button>
+        <button class="ghost-btn small btn-ses-cloud" title="压缩归档至 Google Drive">☁️ 传云盘</button>
+        ${
+          Number(s.audio_size_mb || 0) > 0 && s.status !== "recording"
+            ? `<button class="ghost-btn small btn-ses-clean" title="释放本地大录音（保留文字笔记）">🧹 释放空间</button>`
+            : ""
+        }
+      </div>
+    `;
+    row.querySelector(".btn-ses-rename").addEventListener("click", (e) => {
+      e.stopPropagation();
+      openRenameLessonModal(s);
+    });
+    row.querySelector(".btn-ses-cloud").addEventListener("click", (e) => {
+      e.stopPropagation();
+      openArchiveModal(s);
+    });
+    const cleanBtn = row.querySelector(".btn-ses-clean");
+    if (cleanBtn) {
+      cleanBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const hasCloud = Boolean(s.cloud_archive_path);
+        const msg = hasCloud
+          ? `确认删除「${s.title}」的本地 WAV 录音（约 ${s.audio_size_mb} MB）？\n云端 Google Drive 副本与本地文字笔记均会保留。`
+          : `⚠️ 「${s.title}」尚未上传 Google Drive！\n确定仍要直接删除本地 WAV 录音（约 ${s.audio_size_mb} MB）并只保留文字笔记吗？`;
+        if (!window.confirm(msg)) return;
+        try {
+          const res = await api(`/api/sessions/${s.id}/clear-local-audio`, {
+            method: "POST",
+            body: { force: !hasCloud },
+          });
+          showAlert(`已释放 ${res.freed_mb} MB 本地空间，文字笔记已完整保留。`);
+          openSessionsModal();
+        } catch (err) {
+          showAlert(`清理失败：${err.message}`);
+        }
+      });
+    }
+    row.addEventListener("click", async () => {
+      el.sessionsModal.classList.add("hidden");
+      await loadSession(s.id);
+    });
+    el.sessionsList.appendChild(row);
+  }
+}
+
+document.getElementById("sessions-search")?.addEventListener("input", (e) => {
+  renderSessionsList(e.target.value);
+});
+
+async function openSessionsModal() {
+  el.sessionsModal.classList.remove("hidden");
+  try {
+    const data = await api("/api/sessions");
+    cachedSessionsList = data.sessions || [];
+    renderSessionsList(document.getElementById("sessions-search")?.value || "");
+  } catch (err) {
+    el.sessionsList.innerHTML = `<p style="padding:12px;color:var(--danger)">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+el.btnSessions.addEventListener("click", openSessionsModal);
+
+// --- Settings Modal ---
+
+async function openSettingsModal() {
+  el.settingsModal.classList.remove("hidden");
+  try {
+    const data = await api("/api/settings");
+    state.settings = data.settings;
+    state.keychainStatus = data.keychain || {};
+    state.devices = data.devices || [];
+    populateSettingsForm(data.settings, data.keychain || {}, data.devices || [], data.cost);
+  } catch (err) {
+    showAlert(`加载设置失败：${err.message}`);
+  }
+}
+
+const AGY_MODEL_PRESETS = [
+  { value: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen（快·改写/划词推荐）" },
+  { value: "gemini-4-carbon", label: "Gemini 4 Carbon（均衡）" },
+  { value: "gemini-4-neon", label: "Gemini 4 Neon（旗舰·课后总结推荐）" },
+  { value: "gemini-helium", label: "Gemini Helium" },
+  { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5（语法讲解细腻）" },
+  { value: "claude-opus-5-5", label: "Claude Opus 5.5（深度旗舰）" },
+  { value: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
+  { value: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+];
+
+function normalizeAgyModelAndEffort(model, effort) {
+  const m = String(model || "").trim();
+  let eff = String(effort || "").trim().toLowerCase();
+  const match = m.match(/^(gemini-4-hydrogen|gemini-4-neon|gemini-4-carbon|gemini-helium|claude-sonnet-5-5|claude-opus-5-5)-(low|medium|high|xhigh)$/);
+  if (match) {
+    return { baseModel: match[1], effort: eff || match[2] };
+  }
+  return { baseModel: m, effort: eff };
+}
+
+function populateAgySelect(selectId, effortId, savedModel, savedEffort, fallbackModel, fallbackEffort) {
+  const sel = document.getElementById(selectId);
+  const effSel = document.getElementById(effortId);
+  const norm = normalizeAgyModelAndEffort(savedModel || fallbackModel, savedEffort || fallbackEffort);
+  if (sel) {
+    sel.innerHTML = "";
+    for (const p of AGY_MODEL_PRESETS) {
+      const opt = document.createElement("option");
+      opt.value = p.value;
+      opt.textContent = p.label;
+      sel.appendChild(opt);
+    }
+    const val = AGY_MODEL_PRESETS.some((p) => p.value === norm.baseModel) ? norm.baseModel : fallbackModel;
+    sel.value = val;
+  }
+  if (effSel) {
+    effSel.value = norm.effort || fallbackEffort;
+  }
+}
+
+function populateSettingsForm(s, _kc, devices, cost) {
+  const devSel = document.getElementById("set-asr-device");
+  devSel.innerHTML = `<option value="">系统默认麦克风</option>`;
+  for (const d of devices) {
+    const opt = document.createElement("option");
+    opt.value = d.uid;
+    opt.textContent = d.is_default ? `${d.name}（默认）` : d.name;
+    devSel.appendChild(opt);
+  }
+
+  document.getElementById("set-asr-local-model").value = s.asr.local_model;
+  devSel.value = s.asr.device_uid || "";
+  document.getElementById("set-asr-lang").value = s.asr.language_hint || "auto";
+  document.getElementById("set-asr-reset-sec").value = s.asr.reset_lang_interval_sec ?? 18;
+  document.getElementById("set-asr-vad").value = s.asr.vad_rms_threshold ?? 0.008;
+  document.getElementById("set-asr-hotwords").value = s.asr.hotwords || "";
+
+  document.getElementById("set-asr-furigana").checked = s.asr.enable_furigana !== false;
+  document.getElementById("set-asr-proofread").checked = s.asr.enable_realtime_proofread !== false;
+  document.getElementById("set-proofread-fallback-codex").checked = Boolean(s.asr.proofread_fallback_codex);
+
+  populateAgySelect("set-proofread-model-select", "set-proofread-effort", s.asr.proofread_model, s.asr.proofread_effort, "gemini-4-hydrogen", "low");
+  populateAgySelect("set-lookup-model-select", "set-lookup-effort", s.lookup_llm.model, s.lookup_llm.reasoning_effort, "gemini-4-hydrogen", "low");
+
+  const followChk = document.getElementById("set-summary-follow");
+  followChk.checked = Boolean(s.summary_follow_lookup);
+  document.getElementById("summary-custom-fields").classList.toggle("hidden", followChk.checked);
+  populateAgySelect("set-summary-model-select", "set-summary-effort", s.summary_llm.model, s.summary_llm.reasoning_effort, "gemini-4-neon", "medium");
+
+  document.getElementById("set-expected-hours").value = s.expected_hours || 4;
+  document.getElementById("set-gdrive-dir").value = s.google_drive_dir || "";
+  renderCostInfo(cost);
+}
+
+function renderCostInfo(cost) {
+  if (!cost) return;
+  const ul = document.getElementById("cost-summary-list");
+  ul.innerHTML = `
+    <li><strong>预计录音空间（16kHz 单声道）：</strong>约 ${cost.estimated_audio_disk_mb} MB / ${cost.expected_hours} 小时</li>
+    <li><strong>本机转写与振假名：</strong>${escapeHtml(cost.asr_cost)}</li>
+    <li><strong>音频去向：</strong>${escapeHtml(cost.audio_destination)}</li>
+    <li><strong>实时改写与注音：</strong>${escapeHtml(cost.proofread_destination || "反重力 CLI")}</li>
+    <li><strong>划词问答去向：</strong>${escapeHtml(cost.lookup_destination)}</li>
+    <li><strong>课后总结去向：</strong>${escapeHtml(cost.summary_destination)}</li>
+  `;
+}
+
+function collectSettingsPatch() {
+  const codexFb = document.getElementById("set-proofread-fallback-codex").checked;
+  return {
+    asr: {
+      provider: "local_qwen3",
+      local_model: document.getElementById("set-asr-local-model").value,
+      device_uid: document.getElementById("set-asr-device").value,
+      language_hint: document.getElementById("set-asr-lang").value,
+      reset_lang_interval_sec: Number(document.getElementById("set-asr-reset-sec").value || 18),
+      vad_rms_threshold: Number(document.getElementById("set-asr-vad").value || 0.008),
+      hotwords: document.getElementById("set-asr-hotwords").value.trim(),
+      enable_cloud_refine: false,
+      enable_furigana: document.getElementById("set-asr-furigana").checked,
+      enable_realtime_proofread: document.getElementById("set-asr-proofread").checked,
+      proofread_model: document.getElementById("set-proofread-model-select").value,
+      proofread_effort: document.getElementById("set-proofread-effort").value,
+      proofread_fallback_codex: codexFb,
+    },
+    lookup_llm: {
+      provider: "agy",
+      model: document.getElementById("set-lookup-model-select").value,
+      reasoning_effort: document.getElementById("set-lookup-effort").value,
+      base_url: "",
+    },
+    summary_follow_lookup: document.getElementById("set-summary-follow").checked,
+    summary_llm: {
+      provider: "agy",
+      model: document.getElementById("set-summary-model-select").value,
+      reasoning_effort: document.getElementById("set-summary-effort").value,
+      base_url: "",
+    },
+    enable_fallback_llm: codexFb,
+    fallback_llm: {
+      provider: "codex",
+      model: "",
+      reasoning_effort: "low",
+      base_url: "",
+    },
+    expected_hours: Number(document.getElementById("set-expected-hours").value || 4),
+    google_drive_dir: document.getElementById("set-gdrive-dir").value.trim(),
+  };
+}
+
+document.getElementById("set-summary-follow").addEventListener("change", (e) => {
+  document.getElementById("summary-custom-fields").classList.toggle("hidden", e.target.checked);
+});
+
+document.getElementById("btn-test-lookup").addEventListener("click", async () => {
+  const out = document.getElementById("lookup-test-result");
+  out.textContent = "正在测试反重力 CLI 连接…";
+  try {
+    const patch = collectSettingsPatch();
+    const res = await api("/api/settings/test-llm", {
+      method: "POST",
+      body: patch.lookup_llm,
+    });
+    out.textContent = res.ok ? `✅ 反重力已连通（回复：${res.reply}）` : `❌ 失败：${res.error}`;
+  } catch (err) {
+    out.textContent = `❌ ${err.message}`;
+  }
+});
+
+document.getElementById("btn-warmup-asr").addEventListener("click", async () => {
+  const out = document.getElementById("asr-test-result");
+  out.textContent = "正在预热/检查本地转写模型…";
+  try {
+    const patch = collectSettingsPatch();
+    await api("/api/settings", { method: "PUT", body: patch });
+    const res = await api("/api/asr/warmup", { method: "POST" });
+    out.textContent = res.ok ? `✅ 已就绪：${res.model}（耗时 ${res.elapsed_sec}s）` : `❌ ${res.error}`;
+  } catch (err) {
+    out.textContent = `❌ ${err.message}`;
+  }
+});
+
+document.getElementById("btn-save-settings").addEventListener("click", async () => {
+  try {
+    const patch = collectSettingsPatch();
+    const res = await api("/api/settings", { method: "PUT", body: patch });
+    state.settings = res.settings;
+    renderCostInfo(res.cost);
+    el.asrLabel.textContent = shortAsrName(res.settings.asr);
+    updateStatusBarAiLabel(res.settings);
+    applyFuriganaVisibility(res.settings.asr.enable_furigana !== false);
+    el.settingsModal.classList.add("hidden");
+  } catch (err) {
+    showAlert(`保存设置失败：${err.message}`);
+  }
+});
+
+function updateStatusBarAiLabel(s) {
+  if (!el.statusAiLabel || !s) return;
+  const lm = s.lookup_llm?.model || "gemini-4-hydrogen";
+  el.statusAiLabel.textContent = `AI · 反重力 CLI（${lm}）`;
+}
+
+function applyFuriganaVisibility(show) {
+  state.showFurigana = Boolean(show);
+  document.body.classList.toggle("hide-furigana", !state.showFurigana);
+  if (el.btnToggleFurigana) {
+    el.btnToggleFurigana.classList.toggle("active", state.showFurigana);
+    el.btnToggleFurigana.textContent = state.showFurigana ? "振假名 开" : "振假名 关";
+  }
+}
+
+el.btnToggleFurigana?.addEventListener("click", () => {
+  applyFuriganaVisibility(!state.showFurigana);
+});
+
+function renderProofreadBar(status) {
+  if (!status) return;
+  state.proofreadStatus = status;
+  const engEl = document.getElementById("proofread-engine");
+  const progEl = document.getElementById("proofread-progress");
+  const autoEl = document.getElementById("proofread-auto-count");
+  const pendBtn = document.getElementById("btn-jump-pending");
+  const pendCnt = document.getElementById("proofread-pending-count");
+  const batchBtn = document.getElementById("btn-run-pending-proofread");
+
+  if (engEl) {
+    engEl.textContent = status.enabled
+      ? `实时改写与注音 · ${status.engine_label || "反重力 agy"}`
+      : "实时改写已关闭（仅本地离线振假名）";
+  }
+  if (progEl) {
+    if (!status.enabled) {
+      progEl.textContent = "";
+    } else if (status.paused_reason) {
+      progEl.textContent = `· ${status.paused_reason}`;
+    } else if (status.in_flight > 0) {
+      progEl.textContent = `· ${status.in_flight} 句处理中${status.queued > 0 ? `（排队 ${status.queued}）` : ""}`;
+    } else if (status.queued > 0) {
+      progEl.textContent = `· 攒批等待中（${status.queued}/3 句）`;
+    } else {
+      progEl.textContent = "· 就绪";
+    }
+  }
+  if (autoEl) autoEl.textContent = `已纠正 ${status.auto_applied || 0}`;
+  const pendN = Number(status.pending_confirm || 0);
+  if (pendCnt) pendCnt.textContent = String(pendN);
+  if (pendBtn) pendBtn.classList.toggle("hidden", pendN <= 0);
+  if (batchBtn) {
+    const canRun = Boolean(state.session && !state.recording && state.segments.length > 0 && status.in_flight === 0);
+    batchBtn.classList.toggle("hidden", !canRun);
+  }
+}
+
+document.getElementById("btn-jump-pending")?.addEventListener("click", () => {
+  const conflicts = state.segments.filter((s) => s.status === "refine_conflict" && s.refined_candidate);
+  if (!conflicts.length) return;
+  state.lastPendingJumpIdx = (state.lastPendingJumpIdx + 1) % conflicts.length;
+  const target = conflicts[state.lastPendingJumpIdx];
+  state.expandedConflictIds.add(target.id);
+  let row = el.transcriptList.querySelector(`.segment-row[data-seg-id="${target.id}"]`);
+  if (!row) {
+    state.renderStartIndex = 0;
+    renderTranscriptFull(false);
+    row = el.transcriptList.querySelector(`.segment-row[data-seg-id="${target.id}"]`);
+  } else {
+    const fresh = createSegmentNode(target);
+    row.replaceWith(fresh);
+    row = fresh;
+  }
+  if (row) {
+    state.autoFollow = false;
+    updateBackLiveButton();
+    row.scrollIntoView({ behavior: "smooth", block: "center" });
+    row.classList.add("seg-row-flash");
+    setTimeout(() => row.classList.remove("seg-row-flash"), 1200);
+  }
+});
+
+document.getElementById("btn-run-pending-proofread")?.addEventListener("click", async () => {
+  if (!state.session) return;
+  const btn = document.getElementById("btn-run-pending-proofread");
+  btn.disabled = true;
+  btn.textContent = "校对中…";
+  try {
+    const res = await api(`/api/sessions/${state.session.id}/proofread-pending`, { method: "POST" });
+    if (res.ok) {
+      showAlert(`✅ 反重力批量校对完成（处理 ${res.processed} 句，更新 ${res.updated} 处）。`);
+    } else {
+      showAlert(`批量校对中断：${res.error || "未知错误"}`);
+    }
+  } catch (err) {
+    showAlert(`批量校对失败：${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "批量校对";
+  }
+});
+
+function shortAsrName(asr) {
+  if (!asr) return "本地 Qwen3 1.7B";
+  return (asr.local_model || "").includes("0.6B") ? "本地 Qwen3 0.6B" : "本地 Qwen3 1.7B";
+}
+
+// --- Native Controls & UI Wiring ---
+
+el.btnSettings.addEventListener("click", openSettingsModal);
+el.alertDismiss.addEventListener("click", hideAlert);
+
+el.btnPin.addEventListener("click", () => {
+  state.alwaysOnTop = !state.alwaysOnTop;
+  el.btnPin.classList.toggle("active", state.alwaysOnTop);
+  postNative("setAlwaysOnTop", { enabled: state.alwaysOnTop });
+});
+
+el.btnFinder.addEventListener("click", async () => {
+  if (!state.session) return;
+  if (!postNative("openInFinder", { path: state.session.dir_path })) {
+    await api(`/api/sessions/${state.session.id}/open-finder`, { method: "POST" }).catch(() => {});
+  }
+});
+
+document.querySelectorAll(".tab-btn").forEach((b) => {
+  b.addEventListener("click", () => switchTab(b.dataset.tab));
+});
+
+document.querySelectorAll(".close-modal").forEach((b) => {
+  b.addEventListener("click", () => {
+    document.getElementById(b.dataset.close).classList.add("hidden");
+  });
+});
+
+// Resizer between transcript & right panel
+(() => {
+  const resizer = document.getElementById("pane-resizer");
+  const leftPane = document.querySelector(".pane-transcript");
+  const rightPane = document.querySelector(".pane-right");
+  let dragging = false;
+  resizer.addEventListener("mousedown", () => (dragging = true));
+  document.addEventListener("mouseup", () => (dragging = false));
+  document.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const total = window.innerWidth;
+    const leftRatio = Math.max(0.32, Math.min(0.72, e.clientX / total));
+    leftPane.style.flex = `${leftRatio}`;
+    rightPane.style.flex = `${1 - leftRatio}`;
+  });
+})();
+
+// --- WebSocket Real-Time Channel ---
+
+function connectWS() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const qs = new URLSearchParams();
+  if (TOKEN) qs.set("token", TOKEN);
+  if (state.lastSeq > 0) qs.set("last_seq", String(state.lastSeq));
+  const qStr = qs.toString();
+  const ws = new WebSocket(`${proto}//${location.host}/ws${qStr ? `?${qStr}` : ""}`);
+  state.ws = ws;
+
+  ws.onmessage = (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (msg.seq && Number(msg.seq) > state.lastSeq) {
+      state.lastSeq = Number(msg.seq);
+    }
+    handleEvent(msg);
+  };
+
+  ws.onclose = () => {
+    setTimeout(connectWS, 1500);
+  };
+}
+
+function handleEvent(msg) {
+  switch (msg.type) {
+    case "metrics": {
+      el.recTimer.textContent = formatTs(msg.duration_sec || 0);
+      const pct = Math.min(100, Math.max(4, Math.round((msg.rms || 0) * 600)));
+      el.levelBar.style.width = `${pct}%`;
+      if (msg.recording) {
+        el.recDot.className = "dot dot-rec";
+        el.recSaved.textContent = msg.last_saved_ago_sec != null ? `${Math.round(msg.last_saved_ago_sec)}s 前落盘` : "录制中";
+        if (
+          IS_IPAD_MODE &&
+          msg.session_id &&
+          (!state.session || state.session.id !== msg.session_id) &&
+          !state._autoSwitchingSession
+        ) {
+          state._autoSwitchingSession = true;
+          loadSession(msg.session_id).finally(() => {
+            state._autoSwitchingSession = false;
+          });
+        }
+      } else {
+        el.recDot.className = "dot dot-idle";
+        el.recSaved.textContent = state.session ? "已停录" : "未开录";
+      }
+      if (msg.disk_free_gb != null && msg.disk_free_gb >= 0) {
+        el.diskFree.textContent = `${msg.disk_free_gb.toFixed(1)} GB`;
+      }
+      el.asrLabel.textContent = msg.asr_engine_label || el.asrLabel.textContent;
+      if (msg.asr_state === "loading") {
+        el.asrDot.className = "dot dot-warn";
+        el.asrLag.textContent = "模型预热中…";
+      } else if (msg.asr_state === "ready" || msg.asr_state === "running") {
+        el.asrDot.className = "dot dot-ok";
+        const lag = Number(msg.asr_lag_sec || 0);
+        el.asrLag.textContent = msg.recording ? `落后 ${lag.toFixed(1)}s` : "已就绪";
+      } else if (msg.asr_state === "error") {
+        el.asrDot.className = "dot dot-warn";
+        el.asrLag.textContent = "异常重启中";
+      }
+      const gapSec = Number(msg.pending_gap_sec || 0);
+      el.asrGap.classList.toggle("hidden", gapSec < 1);
+      el.asrGap.textContent = `待补 ${Math.round(gapSec)}s`;
+
+      // Sync lightweight telemetry to macOS menu bar every ~1s
+      const now = Date.now();
+      if (now - state.lastMenuSyncTs > 900) {
+        state.lastMenuSyncTs = now;
+        postNative("menuStatus", {
+          recording: Boolean(msg.recording),
+          timer: formatTs(msg.duration_sec || 0),
+          lag: Number(msg.asr_lag_sec || 0).toFixed(1),
+          asrLabel: msg.asr_engine_label || "",
+        });
+      }
+      break;
+    }
+
+    case "session_started":
+      if (msg.session && (!state.session || state.session.id !== msg.session.id)) {
+        state._autoSwitchingSession = true;
+        loadSession(msg.session.id).finally(() => {
+          state._autoSwitchingSession = false;
+        });
+      }
+      break;
+
+    case "segment":
+      if (state.session && msg.session_id === state.session.id) {
+        appendSegmentLive(msg.segment);
+      }
+      break;
+
+    case "proofread_status":
+      if (!msg.session_id || (state.session && msg.session_id === state.session.id)) {
+        const prevBusy = new Set(state.proofreadStatus?.in_flight_ids || []);
+        const nextBusy = new Set(msg.in_flight_ids || []);
+        renderProofreadBar(msg);
+        // Refresh affected rows so ⏱ busy dot appears/clears cleanly without full re-render
+        if (!state.selectionFrozen && !state.isMouseSelecting) {
+          for (const sid of new Set([...prevBusy, ...nextBusy])) {
+            if (prevBusy.has(sid) !== nextBusy.has(sid)) {
+              const seg = state.segments.find((s) => s.id === sid);
+              const row = el.transcriptList.querySelector(`.segment-row[data-seg-id="${sid}"]`);
+              if (seg && row) row.replaceWith(createSegmentNode(seg));
+            }
+          }
+        }
+      }
+      break;
+
+    case "segment_updated":
+      if (state.session && msg.session_id === state.session.id && msg.segment) {
+        applySegmentUpdate(msg.segment);
+        if (state.activeLookupId) renderActiveLookup();
+      }
+      break;
+
+    case "handout_updated":
+      if (!msg.session_id || (state.session && msg.session_id === state.session.id)) {
+        renderHandoutUI(msg.handout);
+      }
+      break;
+
+    case "draft":
+      if (state.session && msg.session_id === state.session.id) {
+        updateDraftLive(msg.draft);
+      }
+      break;
+
+    case "lookup_update":
+      if (state.session && msg.session_id === state.session.id) {
+        upsertLookup(msg.lookup);
+      }
+      break;
+
+    case "summary_progress":
+      if (state.session && msg.session_id === state.session.id) {
+        el.summaryProgress.textContent = msg.stage || "正在整理课堂笔记…";
+        el.summaryProgress.classList.remove("hidden");
+        if (msg.markdown != null) {
+          state.activeSummary = { ...(state.activeSummary || {}), markdown: msg.markdown, status: "running" };
+          renderSummary();
+        }
+      }
+      break;
+
+    case "summary_update":
+      if (state.session && msg.session_id === state.session.id) {
+        state.activeSummary = msg.summary;
+        renderSummary();
+      }
+      break;
+
+    case "alert":
+      if (msg.message) showAlert(msg.message);
+      break;
+  }
+}
+
+function applySegmentUpdate(seg) {
+  const idx = state.segments.findIndex((s) => s.id === seg.id);
+  if (idx >= 0) {
+    state.segments[idx] = { ...state.segments[idx], ...seg };
+  }
+  if (state.selectionFrozen || state.isMouseSelecting) return;
+  const row = el.transcriptList.querySelector(`.segment-row[data-seg-id="${seg.id}"]`);
+  if (row) {
+    const fresh = createSegmentNode(state.segments[idx] || seg);
+    row.replaceWith(fresh);
+  }
+}
+
+// --- Handout OCR & Live Hotword Injection ---
+
+function renderHandoutUI(handout) {
+  const text = handout?.text || "";
+  const terms = handout?.terms || [];
+  state.currentHandoutTerms = [...terms];
+  const badge = document.getElementById("handout-count-badge");
+  if (badge) badge.textContent = `${terms.length}词`;
+  const ta = document.getElementById("handout-textarea");
+  if (ta) ta.value = text;
+  const wrap = document.getElementById("handout-terms-wrap");
+  if (wrap) {
+    if (!terms.length) {
+      wrap.innerHTML = `<span class="muted-hint">尚未提取热词——粘贴或拖入讲义截图后自动识别（上限 30 词，点 × 可移除）</span>`;
+    } else {
+      wrap.innerHTML = "";
+      terms.forEach((t, i) => {
+        const chip = document.createElement("span");
+        chip.className = "term-chip";
+        chip.innerHTML = `<span>${escapeHtml(t)}</span><button class="term-chip-del" title="移除此热词">×</button>`;
+        chip.querySelector(".term-chip-del").addEventListener("click", async () => {
+          const next = state.currentHandoutTerms.filter((_, idx) => idx !== i);
+          const qs = state.session ? `?session_id=${encodeURIComponent(state.session.id)}` : "";
+          try {
+            const res = await api(`/api/handout/terms${qs}`, { method: "PUT", body: { terms: next } });
+            renderHandoutUI(res);
+          } catch (err) {
+            showAlert(`更新热词失败：${err.message}`);
+          }
+        });
+        wrap.appendChild(chip);
+      });
+    }
+  }
+}
+
+async function openHandoutModal() {
+  document.getElementById("handout-modal").classList.remove("hidden");
+  document.getElementById("handout-ocr-status").textContent = "";
+  try {
+    const qs = state.session ? `?session_id=${encodeURIComponent(state.session.id)}` : "";
+    const data = await api(`/api/handout${qs}`);
+    renderHandoutUI(data);
+  } catch (err) {
+    showAlert(`加载讲义失败：${err.message}`);
+  }
+}
+
+async function uploadHandoutImageFile(file) {
+  const statusEl = document.getElementById("handout-ocr-status");
+  statusEl.textContent = `正在离线 OCR 识别「${file.name || "截图"}」…`;
+  try {
+    const b64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("读取图片失败"));
+      reader.readAsDataURL(file);
+    });
+    const qs = state.session ? `?session_id=${encodeURIComponent(state.session.id)}` : "";
+    const res = await api(`/api/handout/image${qs}`, {
+      method: "POST",
+      body: { image_base64: b64, filename: file.name || "slide.png" },
+    });
+    renderHandoutUI(res);
+    statusEl.textContent = `✅ 识别成功，已提取 ${res.terms?.length || 0} 个本课热词并实时注入转写！`;
+  } catch (err) {
+    statusEl.textContent = `❌ ${err.message}`;
+  }
+}
+
+document.getElementById("btn-handout")?.addEventListener("click", openHandoutModal);
+document.getElementById("btn-pick-handout-img")?.addEventListener("click", () => {
+  document.getElementById("handout-file-input")?.click();
+});
+document.getElementById("handout-file-input")?.addEventListener("change", async (e) => {
+  const files = Array.from(e.target.files || []);
+  for (const f of files) {
+    await uploadHandoutImageFile(f);
+  }
+  e.target.value = "";
+});
+
+(() => {
+  const dz = document.getElementById("handout-dropzone");
+  if (!dz) return;
+  dz.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dz.classList.add("dragover");
+  });
+  dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+  dz.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    dz.classList.remove("dragover");
+    const files = Array.from(e.dataTransfer?.files || []).filter((f) => f.type.startsWith("image/"));
+    for (const f of files) {
+      await uploadHandoutImageFile(f);
+    }
+  });
+})();
+
+// Support Cmd+V pasting screenshots directly when Handout modal is open
+document.addEventListener("paste", async (e) => {
+  const modal = document.getElementById("handout-modal");
+  if (!modal || modal.classList.contains("hidden")) return;
+  const items = Array.from(e.clipboardData?.items || []);
+  const imgItem = items.find((it) => it.type && it.type.startsWith("image/"));
+  if (!imgItem) return;
+  e.preventDefault();
+  const file = imgItem.getAsFile();
+  if (file) await uploadHandoutImageFile(file);
+});
+
+document.getElementById("btn-save-handout")?.addEventListener("click", async () => {
+  const text = document.getElementById("handout-textarea").value;
+  const qs = state.session ? `?session_id=${encodeURIComponent(state.session.id)}` : "";
+  try {
+    const res = await api(`/api/handout${qs}`, { method: "PUT", body: { text } });
+    renderHandoutUI(res);
+    document.getElementById("handout-ocr-status").textContent = `✅ 已保存并热注入 ${res.terms?.length || 0} 个词汇！`;
+  } catch (err) {
+    showAlert(`保存讲义失败：${err.message}`);
+  }
+});
+
+document.getElementById("btn-clear-handout")?.addEventListener("click", async () => {
+  const qs = state.session ? `?session_id=${encodeURIComponent(state.session.id)}` : "";
+  try {
+    const res = await api(`/api/handout${qs}`, { method: "PUT", body: { text: "" } });
+    renderHandoutUI(res);
+    document.getElementById("handout-ocr-status").textContent = "已清空本课讲义";
+  } catch (err) {
+    showAlert(`清空失败：${err.message}`);
+  }
+});
+
+// --- iPad LAN Companion & Snap-Board-to-Timeline ---
+
+async function compressImageToDataUrl(file, maxSide = 1600, quality = 0.85) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const reader = new FileReader();
+    reader.onload = () => {
+      img.onload = () => {
+        let w = img.width;
+        let h = img.height;
+        if (Math.max(w, h) > maxSide) {
+          const ratio = maxSide / Math.max(w, h);
+          w = Math.round(w * ratio);
+          h = Math.round(h * ratio);
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.onerror = () => resolve(String(reader.result || ""));
+      img.src = String(reader.result || "");
+    };
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+document.getElementById("btn-snap-board")?.addEventListener("click", () => {
+  if (!state.session) {
+    showAlert("请先点击「开始上课」或打开一节课后再拍板书。");
+    return;
+  }
+  document.getElementById("board-snap-input")?.click();
+});
+
+document.getElementById("board-snap-input")?.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file || !state.session) return;
+  const btn = document.getElementById("btn-snap-board");
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "📷 上传识别中…";
+  try {
+    const b64 = await compressImageToDataUrl(file, 1600, 0.85);
+    const res = await api(`/api/sessions/${state.session.id}/snapshots`, {
+      method: "POST",
+      body: { image_base64: b64, filename: "board.jpg" },
+    });
+    const termCount = (res.terms || []).length;
+    showAlert(
+      termCount > 0
+        ? `📷 板书已按当前时间戳钉入字幕流，并提取 ${termCount} 个热词注入转写！`
+        : "📷 板书已按当前时间戳钉入字幕流！"
+    );
+  } catch (err) {
+    showAlert(`拍板书上传失败：${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+});
+
+function renderIpadLanInfo(info) {
+  const chk = document.getElementById("ipad-lan-toggle");
+  const box = document.getElementById("ipad-qr-box");
+  if (chk) chk.checked = Boolean(info.enabled);
+  const btnSync = document.getElementById("btn-ipad-sync");
+  if (btnSync) btnSync.classList.toggle("active", Boolean(info.enabled));
+  if (!box) return;
+  box.classList.toggle("hidden", !info.enabled);
+  if (info.enabled) {
+    const qrImg = document.getElementById("ipad-qr-img");
+    if (qrImg && info.qr_base64) {
+      qrImg.src = `data:image/png;base64,${info.qr_base64}`;
+    }
+    const urlEl = document.getElementById("ipad-primary-url");
+    if (urlEl) urlEl.textContent = info.primary_url || "未检测到局域网 IP（请确认已连 Wi-Fi 或手机热点）";
+    const altEl = document.getElementById("ipad-alt-urls");
+    if (altEl) {
+      if ((info.urls || []).length > 1) {
+        altEl.textContent = `其他备选地址：${info.urls.slice(1).join("  |  ")}`;
+      } else {
+        altEl.textContent = "提示：若教室公共 Wi-Fi 开启了设备隔离，可连同一手机热点或用 Type-C 线直连 Mac 后点「刷新网络地址」。";
+      }
+    }
+  }
+}
+
+async function openIpadModal() {
+  document.getElementById("ipad-modal").classList.remove("hidden");
+  try {
+    const info = await api("/api/lan/info");
+    renderIpadLanInfo(info);
+  } catch (err) {
+    showAlert(`获取局域网信息失败：${err.message}`);
+  }
+}
+
+document.getElementById("btn-ipad-sync")?.addEventListener("click", openIpadModal);
+
+document.getElementById("ipad-lan-toggle")?.addEventListener("change", async (e) => {
+  try {
+    const info = await api("/api/lan/toggle", {
+      method: "POST",
+      body: { enabled: e.target.checked },
+    });
+    renderIpadLanInfo(info);
+  } catch (err) {
+    showAlert(`切换 iPad 协作失败：${err.message}`);
+  }
+});
+
+document.getElementById("btn-refresh-ipad-qr")?.addEventListener("click", async () => {
+  try {
+    const info = await api("/api/lan/info");
+    renderIpadLanInfo(info);
+  } catch (err) {
+    showAlert(`刷新网络地址失败：${err.message}`);
+  }
+});
+
+document.getElementById("btn-copy-ipad-url")?.addEventListener("click", async () => {
+  const txt = document.getElementById("ipad-primary-url")?.textContent || "";
+  if (!txt.startsWith("http")) return;
+  await copyTextSafe(txt);
+  const b = document.getElementById("btn-copy-ipad-url");
+  b.textContent = "已复制";
+  setTimeout(() => (b.textContent = "复制链接"), 1200);
+});
+
+// --- Bootstrap ---
+
+async function loadSession(sessionId) {
+  const data = await api(`/api/sessions/${sessionId}`);
+  state.session = data.session;
+  state.recording = Boolean(data.is_active_recording);
+  state.segments = data.segments || [];
+  state.draft = data.draft || null;
+  state.lookups = data.lookups || [];
+  state.summaries = data.summaries || [];
+  state.activeSummary = state.summaries[0] || null;
+  state.activeLookupId = state.lookups[0]?.id || null;
+  state.autoFollow = true;
+  state.pendingSegments = [];
+  state.pendingNewCount = 0;
+
+  el.sessionTitle.textContent = `${state.session.title} ✏️`;
+  renderHandoutUI(data.handout || { text: "", terms: [] });
+  if (data.proofread) renderProofreadBar(data.proofread);
+  updateRecordingButtons();
+  renderTranscriptFull(true);
+  renderLookupsList();
+  renderActiveLookup();
+  renderSummary();
+}
+
+async function init() {
+  connectWS();
+  try {
+    const boot = await api("/api/bootstrap");
+    state.settings = boot.settings;
+    el.asrLabel.textContent = shortAsrName(boot.settings.asr);
+    updateStatusBarAiLabel(boot.settings);
+    applyFuriganaVisibility(boot.settings.asr?.enable_furigana !== false);
+    if (boot.active_session_id) {
+      await loadSession(boot.active_session_id);
+    } else if (boot.latest_session_id) {
+      await loadSession(boot.latest_session_id);
+    }
+  } catch (err) {
+    showAlert(`初始化失败：${err.message}`);
+  }
+}
+
+init();
