@@ -30,13 +30,57 @@ struct AudioManifest: Codable {
     var rmsDb: Double
     var diskFreeGb: Double
     var parts: [PartMeta]
+    /// Wall-clock outages. Audio positions never include them, so they are recorded separately.
+    var interruptions: [Interruption]?
+}
+
+struct Interruption: Codable {
+    let atSample: Int64
+    let startTs: Double
+    let endTs: Double
+    let reason: String
+}
+
+// MARK: - Telemetry (best effort: must never block or kill capture)
+
+/// The backend may die (closed pipe) or hang (full pipe). manifest.json on disk is the source of truth;
+/// stdout is only a hint, so lines are dropped rather than waited for.
+final class Telemetry {
+    static let shared = Telemetry()
+    private let lock = NSLock()
+    private var leftover: [UInt8] = []
+
+    func makeNonBlocking() {
+        signal(SIGPIPE, SIG_IGN)
+        var st = stat()
+        if fstat(STDOUT_FILENO, &st) == 0, (st.st_mode & S_IFMT) == S_IFIFO {
+            _ = fcntl(STDOUT_FILENO, F_SETFL, fcntl(STDOUT_FILENO, F_GETFL) | O_NONBLOCK)
+        }
+    }
+
+    func send(_ line: [UInt8]) {
+        lock.lock()
+        defer { lock.unlock() }
+        // Finish a partially written line first so the reader never sees two lines glued together
+        leftover = unwritten(of: leftover)
+        guard leftover.isEmpty else { return }
+        let rest = unwritten(of: line)
+        leftover = rest.count == line.count ? [] : rest
+    }
+
+    private func unwritten(of bytes: [UInt8]) -> [UInt8] {
+        var offset = 0
+        while offset < bytes.count {
+            let n = bytes.withUnsafeBytes { Darwin.write(STDOUT_FILENO, $0.baseAddress! + offset, bytes.count - offset) }
+            if n > 0 { offset += n } else if n < 0 && errno == EINTR { continue } else { break }
+        }
+        return Array(bytes[offset...])
+    }
 }
 
 func emitJSON(_ dict: [String: Any]) {
-    if let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
-       let line = String(data: data, encoding: .utf8) {
-        fputs(line + "\n", stdout)
-        fflush(stdout)
+    if let data = try? JSONSerialization.data(withJSONObject: dict, options: []) {
+        Telemetry.shared.send([UInt8](data) + [0x0A])
     }
 }
 
@@ -199,6 +243,24 @@ func findDeviceID(byUID targetUID: String) -> AudioDeviceID? {
     return nil
 }
 
+func builtInInputUID() -> String? {
+    for dev in listInputDevices() {
+        guard let id = findDeviceID(byUID: dev.uid) else { continue }
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &transport) == noErr,
+           transport == kAudioDeviceTransportTypeBuiltIn {
+            return dev.uid
+        }
+    }
+    return nil
+}
+
 // MARK: - Rolling WAV Writer (Crash-Safe, Zero Race Condition)
 
 final class RollingWavWriter {
@@ -220,6 +282,10 @@ final class RollingWavWriter {
     private var latestRms: Double = 0
     private var latestRmsDb: Double = -60.0
     private var isStopped: Bool = false
+    private var interruptions: [Interruption] = []
+    private var lastWriteErrorTs: Double = 0
+    private var cachedDiskFreeGb: Double = -1
+    private var lastDiskCheckTs: Double = 0
 
     init(sessionDir: String, sampleRate: Int, segmentSeconds: Int) throws {
         self.sessionDir = sessionDir
@@ -229,21 +295,71 @@ final class RollingWavWriter {
         self.maxSamplesPerPart = Int64(self.segmentSeconds) * Int64(sampleRate)
 
         try FileManager.default.createDirectory(atPath: audioDir, withIntermediateDirectories: true)
-        try loadExistingStateIfAny()
+        cachedDiskFreeGb = diskFreeGB(at: audioDir)
+        lastDiskCheckTs = Date().timeIntervalSince1970
+        loadExistingState()
         try openPartIfNeeded()
         writeManifest(recording: true)
     }
 
-    private func loadExistingStateIfAny() throws {
+    /// Resume a session without ever touching audio that is already on disk.
+    /// Files are authoritative: the manifest may be missing, unreadable, or slightly behind them.
+    private func loadExistingState() {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
         let manifestPath = (audioDir as NSString).appendingPathComponent("manifest.json")
-        guard let data = FileManager.default.contents(atPath: manifestPath),
-              let existing = try? JSONDecoder().decode(AudioManifest.self, from: data) else {
-            return
+        let previous = FileManager.default.contents(atPath: manifestPath)
+            .flatMap { try? decoder.decode(AudioManifest.self, from: $0) }
+
+        var samplesOnDisk: [Int: Int64] = [:]
+        var lastModified = 0.0
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: audioDir)) ?? [] {
+            guard name.hasPrefix("part_"), name.hasSuffix(".wav"),
+                  let index = Int(name.dropFirst(5).dropLast(4)) else { continue }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: (audioDir as NSString).appendingPathComponent(name))
+            let bytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            samplesOnDisk[index] = max(0, (bytes - 44) / 2)
+            lastModified = max(lastModified, (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
         }
-        self.parts = existing.parts
-        self.totalSamples = existing.totalSamples
-        self.currentPartIndex = existing.parts.count
-        self.currentPartSamples = 0
+
+        let known = Dictionary(uniqueKeysWithValues: (previous?.parts ?? []).map { ($0.index, $0.numSamples) })
+        var start: Int64 = 0
+        for index in Set(known.keys).union(samplesOnDisk.keys).sorted() {
+            // Take the larger count so positions already handed to transcription never move backwards
+            let count = max(known[index] ?? 0, samplesOnDisk[index] ?? 0)
+            let filename = String(format: "part_%04d.wav", index)
+            parts.append(PartMeta(index: index, filename: filename, startSample: start, numSamples: count))
+            repairHeader(filename: filename, samples: samplesOnDisk[index])
+            start += count
+            currentPartIndex = index + 1
+        }
+        totalSamples = start
+        interruptions = previous?.interruptions ?? []
+        if totalSamples > 0 {
+            interruptions.append(Interruption(
+                atSample: totalSamples,
+                startTs: max(previous?.lastSavedTs ?? 0, lastModified),
+                endTs: Date().timeIntervalSince1970,
+                reason: "recorder_restarted"
+            ))
+        }
+    }
+
+    private func repairHeader(filename: String, samples: Int64?) {
+        guard let samples else { return }
+        let fd = open((audioDir as NSString).appendingPathComponent(filename), O_WRONLY)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        let header = makeWavHeader(dataBytes: UInt32(min(Int64(UInt32.max - 44), samples * 2)))
+        _ = header.withUnsafeBytes { pwrite(fd, $0.baseAddress!, 44, 0) }
+    }
+
+    func noteInterruption(startTs: Double, endTs: Double, reason: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if isStopped { return }
+        interruptions.append(Interruption(atSample: totalSamples, startTs: startTs, endTs: endTs, reason: reason))
+        writeManifest(recording: true)
     }
 
     private func makeWavHeader(dataBytes: UInt32) -> Data {
@@ -281,7 +397,8 @@ final class RollingWavWriter {
         if currentFD >= 0 { return }
         let filename = String(format: "part_%04d.wav", currentPartIndex)
         let path = (audioDir as NSString).appendingPathComponent(filename)
-        let fd = open(path, O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+        // O_EXCL: fail loudly rather than ever truncating recorded audio
+        let fd = open(path, O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
         if fd < 0 {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [
                 NSLocalizedDescriptionKey: "Cannot open wav file \(path)"
@@ -341,8 +458,9 @@ final class RollingWavWriter {
             lastSavedTs: now,
             rms: latestRms,
             rmsDb: latestRmsDb,
-            diskFreeGb: diskFreeGB(at: audioDir),
-            parts: parts
+            diskFreeGb: cachedDiskFreeGb,
+            parts: parts,
+            interruptions: interruptions
         )
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
@@ -354,11 +472,37 @@ final class RollingWavWriter {
         }
     }
 
+    /// Asking macOS for free space can be slow, so never do it on the capture path.
+    private func refreshDiskFreeIfStaleLocked(now: Double) {
+        guard now - lastDiskCheckTs >= 15 else { return }
+        lastDiskCheckTs = now
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let free = diskFreeGB(at: self.audioDir)
+            self.lock.lock()
+            self.cachedDiskFreeGb = free
+            self.lock.unlock()
+        }
+    }
+
     func appendSamples(_ samples: UnsafeBufferPointer<Int16>) {
         guard samples.count > 0 else { return }
+        // Telemetry goes out only after the lock is released
+        for event in storeSamples(samples) { emitJSON(event) }
+    }
+
+    private func storeSamples(_ samples: UnsafeBufferPointer<Int16>) -> [[String: Any]] {
+        var events: [[String: Any]] = []
         lock.lock()
         defer { lock.unlock() }
-        if isStopped { return }
+        if isStopped { return events }
+
+        func reportWriteError(_ message: String) {
+            let now = Date().timeIntervalSince1970
+            guard now - lastWriteErrorTs >= 5 else { return }
+            lastWriteErrorTs = now
+            events.append(["type": "error", "message": message, "ts": now])
+        }
 
         // Compute RMS
         var sumSq: Double = 0
@@ -376,8 +520,8 @@ final class RollingWavWriter {
             do {
                 try openPartIfNeeded()
             } catch {
-                emitError("Failed to open WAV part: \(error.localizedDescription)")
-                return
+                reportWriteError("Failed to open WAV part: \(error.localizedDescription)")
+                return events
             }
 
             let remainingInPart = Int(maxSamplesPerPart - currentPartSamples)
@@ -387,9 +531,12 @@ final class RollingWavWriter {
 
             var written = 0
             while written < byteCount {
-                let n = Darwin.write(currentFD, base.advanced(by: written), byteCount - written)
+                // Explicit offsets keep samples aligned even after a partial write on a full disk
+                let position = off_t(44 + currentPartSamples * 2) + off_t(written)
+                let n = pwrite(currentFD, base.advanced(by: written), byteCount - written, position)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 {
-                    emitError("Short write to WAV part: errno=\(errno)")
+                    reportWriteError("Short write to WAV part: errno=\(errno)")
                     break
                 }
                 written += n
@@ -406,6 +553,7 @@ final class RollingWavWriter {
         }
 
         let now = Date().timeIntervalSince1970
+        refreshDiskFreeIfStaleLocked(now: now)
         let needFsync = (now - lastFsyncTs) >= 6.0
         if (now - lastHeaderFlushTs) >= 0.2 || needFsync {
             flushHeaderLocked(doFsync: needFsync)
@@ -415,7 +563,7 @@ final class RollingWavWriter {
         }
         if (now - lastEmitTs) >= 0.12 {
             lastEmitTs = now
-            emitJSON([
+            events.append([
                 "type": "progress",
                 "recording": true,
                 "total_samples": totalSamples,
@@ -425,9 +573,10 @@ final class RollingWavWriter {
                 "rms": latestRms,
                 "rms_db": latestRmsDb,
                 "last_saved_ts": now,
-                "disk_free_gb": diskFreeGB(at: audioDir),
+                "disk_free_gb": cachedDiskFreeGb,
             ])
         }
+        return events
     }
 
     func stop() -> (Int64, Double) {
@@ -445,24 +594,69 @@ final class RollingWavWriter {
 
 // MARK: - Live Microphone Recorder
 
+/// Decides which microphone to use. Pure logic, so it can be tested without audio hardware.
+struct MicrophonePolicy {
+    enum Choice: String { case pinned, fallback, wait }
+    static let fallbackAfter = 5.0  // a pinned mic may vanish briefly while macOS reconfigures
+    static let returnAfter = 3.0    // require a stable return so a loose plug does not cause flapping
+
+    private var pinnedSeen = false
+    private var usingFallback = false
+    private var missingSince: Double?
+    private var backSince: Double?
+
+    mutating func choose(now: Double, pinnedPresent: Bool) -> Choice {
+        if pinnedPresent {
+            pinnedSeen = true
+            missingSince = nil
+            guard usingFallback else { return .pinned }
+            backSince = backSince ?? now
+            if now - backSince! >= Self.returnAfter {
+                usingFallback = false
+                backSince = nil
+                return .pinned
+            }
+            return .fallback
+        }
+        backSince = nil
+        if usingFallback { return .fallback }
+        missingSince = missingSince ?? now
+        if !pinnedSeen || now - missingSince! >= Self.fallbackAfter {
+            usingFallback = true
+            return .fallback
+        }
+        return .wait
+    }
+}
+
+/// Keeps a microphone running for the whole class: checked every second, rebuilt whenever it stops delivering audio.
 final class LiveMicRecorder {
-    private let engine = AVAudioEngine()
+    private static let silentEngineLimit = 3.0
+
     private let writer: RollingWavWriter
-    private let sampleRate: Int
-    private let deviceUID: String?
-    private var converter: AVAudioConverter?
-    private var targetFormat: AVAudioFormat
+    private let pinnedUID: String?
+    private let targetFormat: AVAudioFormat
+    private let control = DispatchQueue(label: "kotonote.capture.control")
+    private var timer: DispatchSourceTimer?
+    private var policy = MicrophonePolicy()
+    private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
+    private var activeUID: String?
+    private var bindFailures = 0
+    private var lastErrorTs = 0.0
+
+    private let bufferLock = NSLock()
+    private var lastBufferTs = 0.0
+    private var lostSince: Double?
 
     init(writer: RollingWavWriter, sampleRate: Int, deviceUID: String?) {
         self.writer = writer
-        self.sampleRate = sampleRate
         // Pin to explicit UID, or snapshot the current default input UID at session start
         // so connecting AirPods mid-class won't silently hijack input to Bluetooth HFP
         if let uid = deviceUID, !uid.isEmpty {
-            self.deviceUID = uid
+            self.pinnedUID = uid
         } else {
-            self.deviceUID = listInputDevices().first(where: { $0.isDefault })?.uid
+            self.pinnedUID = listInputDevices().first(where: { $0.isDefault })?.uid
         }
         self.targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
@@ -472,102 +666,164 @@ final class LiveMicRecorder {
         )!
     }
 
-    func start() throws {
-        try configureAndStartEngine()
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: nil
-        ) { [weak self] _ in
-            guard let self else { return }
-            emitJSON(["type": "info", "message": "Audio device configuration changed; restarting capture"])
-            self.engine.stop()
-            self.engine.inputNode.removeTap(onBus: 0)
-            do {
-                try self.configureAndStartEngine()
-            } catch {
-                emitError("Failed to restart audio engine after device change: \(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func configureAndStartEngine() throws {
-        let inputNode = engine.inputNode
-        if let uid = deviceUID, !uid.isEmpty, let devId = findDeviceID(byUID: uid), let audioUnit = inputNode.audioUnit {
-            var mutableId = devId
-            let status = AudioUnitSetProperty(
-                audioUnit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &mutableId,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
-            if status != noErr {
-                emitJSON(["type": "warn", "message": "Could not bind device \(uid), using default input"])
-            }
-        }
-
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 else {
-            throw NSError(domain: "KotoNoteRecorder", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "Invalid microphone input format (check macOS Microphone permission)"
-            ])
-        }
-
-        guard let conv = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            throw NSError(domain: "KotoNoteRecorder", code: 3, userInfo: [
-                NSLocalizedDescriptionKey: "Cannot create AVAudioConverter from \(inputFormat) to 16kHz Int16 mono"
-            ])
-        }
-        self.converter = conv
-
-        let tapBufferFrames = AVAudioFrameCount(inputFormat.sampleRate * 0.1) // ~100ms
-        inputNode.installTap(onBus: 0, bufferSize: tapBufferFrames, format: inputFormat) { [weak self] buffer, _ in
-            guard let self, let conv = self.converter else { return }
-            let ratio = self.targetFormat.sampleRate / inputFormat.sampleRate
-            let outCapacity = max(128, AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 64)
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: self.targetFormat, frameCapacity: outCapacity) else {
-                return
-            }
-
-            var provided = false
-            var convError: NSError?
-            let status = conv.convert(to: outBuffer, error: &convError) { _, outStatus in
-                if provided {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                provided = true
-                outStatus.pointee = .haveData
-                return buffer
-            }
-
-            if status != .error, outBuffer.frameLength > 0, let channelData = outBuffer.int16ChannelData {
-                let ptr = UnsafeBufferPointer(start: channelData[0], count: Int(outBuffer.frameLength))
-                self.writer.appendSamples(ptr)
-            }
-        }
-
-        engine.prepare()
-        try engine.start()
-        emitJSON([
-            "type": "started",
-            "mode": "microphone",
-            "input_sample_rate": inputFormat.sampleRate,
-            "input_channels": inputFormat.channelCount,
-            "output_sample_rate": sampleRate,
-            "pid": ProcessInfo.processInfo.processIdentifier,
-        ])
+    func start() {
+        let t = DispatchSource.makeTimerSource(queue: control)
+        t.schedule(deadline: .now(), repeating: 1.0)
+        t.setEventHandler { [weak self] in self?.check() }
+        timer = t
+        t.resume()
     }
 
     func stop() {
+        control.sync {
+            timer?.cancel()
+            timer = nil
+            tearDownEngine()
+        }
+    }
+
+    private func check() {
+        let now = Date().timeIntervalSince1970
+        let present = pinnedUID.map { findDeviceID(byUID: $0) != nil } ?? false
+        let choice = policy.choose(now: now, pinnedPresent: present)
+
+        bufferLock.lock()
+        let delivering = now - lastBufferTs < Self.silentEngineLimit
+        bufferLock.unlock()
+        let healthy = delivering && engine?.isRunning == true
+
+        let wantedUID: String?
+        switch choice {
+        case .wait:
+            if !healthy { tearDownEngine() }
+            return
+        case .pinned:
+            wantedUID = pinnedUID
+        case .fallback:
+            wantedUID = builtInInputUID() ?? listInputDevices().first(where: { $0.isDefault })?.uid
+        }
+        if healthy && wantedUID == activeUID { return }
+
+        tearDownEngine()
+        do {
+            guard let uid = wantedUID else { throw captureError("No microphone is connected") }
+            try startEngine(uid: uid)
+            if choice == .fallback {
+                emitJSON(["type": "warn", "code": "mic_fallback", "message": "Selected microphone unavailable; using built-in microphone"])
+            }
+        } catch {
+            tearDownEngine()
+            if now - lastErrorTs >= 10 {
+                lastErrorTs = now
+                emitError("Microphone unavailable, retrying every second: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func captureError(_ message: String) -> NSError {
+        NSError(domain: "KotoNoteRecorder", code: 2, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    private func tearDownEngine() {
         if let obs = configObserver {
             NotificationCenter.default.removeObserver(obs)
             configObserver = nil
         }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        guard let old = engine else { return }
+        old.inputNode.removeTap(onBus: 0)
+        old.stop()
+        engine = nil
+        activeUID = nil
+        bufferLock.lock()
+        if lostSince == nil && lastBufferTs > 0 { lostSince = lastBufferTs }
+        bufferLock.unlock()
+    }
+
+    private func startEngine(uid: String) throws {
+        // A fresh engine each time: one that lived through a device change can keep a stale format
+        let fresh = AVAudioEngine()
+        let input = fresh.inputNode
+        guard var deviceID = findDeviceID(byUID: uid), let unit = input.audioUnit else {
+            throw captureError("Microphone \(uid) disappeared")
+        }
+        let status = AudioUnitSetProperty(
+            unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+            &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        if status != noErr {
+            bindFailures += 1
+            if bindFailures < 5 { throw captureError("Could not select microphone \(uid) (\(status))") }
+            emitJSON(["type": "warn", "message": "Could not bind device \(uid), using default input"])
+        } else {
+            bindFailures = 0
+        }
+
+        let inputFormat = input.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0 && inputFormat.channelCount > 0 else {
+            throw captureError("Invalid microphone input format (check macOS Microphone permission)")
+        }
+
+        // The converter follows the real buffer format, which can differ from the one reported before start
+        var converter: AVAudioConverter?
+        input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inputFormat.sampleRate * 0.1), format: nil) { [weak self] buffer, _ in
+            guard let self else { return }
+            if converter == nil || converter!.inputFormat != buffer.format {
+                converter = AVAudioConverter(from: buffer.format, to: self.targetFormat)
+            }
+            if let converter { self.consume(buffer, with: converter) }
+        }
+        engine = fresh
+        activeUID = uid
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: fresh, queue: nil
+        ) { [weak self] _ in
+            // macOS stops the engine itself when a restart is needed; check() sees that and rebuilds it
+            self?.control.asyncAfter(deadline: .now() + 0.2) { self?.check() }
+        }
+
+        fresh.prepare()
+        try fresh.start()
+        bufferLock.lock()
+        lastBufferTs = Date().timeIntervalSince1970  // grace period for the first buffer
+        bufferLock.unlock()
+        emitJSON([
+            "type": "started",
+            "mode": "microphone",
+            "device_uid": uid,
+            "input_sample_rate": inputFormat.sampleRate,
+            "input_channels": inputFormat.channelCount,
+            "output_sample_rate": targetFormat.sampleRate,
+            "pid": ProcessInfo.processInfo.processIdentifier,
+        ])
+    }
+
+    private func consume(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter) {
+        let ratio = targetFormat.sampleRate / buffer.format.sampleRate
+        let capacity = max(128, AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 64)
+        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
+        var provided = false
+        var convError: NSError?
+        let status = converter.convert(to: out, error: &convError) { _, outStatus in
+            if provided {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            provided = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, out.frameLength > 0, let channel = out.int16ChannelData else { return }
+
+        let now = Date().timeIntervalSince1970
+        bufferLock.lock()
+        let outageStart = lostSince
+        lostSince = nil
+        lastBufferTs = now
+        bufferLock.unlock()
+        if let outageStart, now - outageStart > 1.0 {
+            writer.noteInterruption(startTs: outageStart, endTs: now, reason: "microphone_lost")
+        }
+        writer.appendSamples(UnsafeBufferPointer(start: channel[0], count: Int(out.frameLength)))
     }
 }
 
@@ -687,6 +943,16 @@ if args["check-permission"] != nil {
     exit(0)
 }
 
+// Test hook: "1,0,0,1" = pinned mic present/absent, one entry per second
+if let timeline = args["simulate-mic-presence"] {
+    var policy = MicrophonePolicy()
+    let choices = timeline.split(separator: ",").enumerated().map {
+        policy.choose(now: Double($0.offset), pinnedPresent: $0.element == "1").rawValue
+    }
+    print(choices.joined(separator: ","))
+    exit(0)
+}
+
 guard let sessionDir = args["session-dir"], !sessionDir.isEmpty else {
     fputs("Usage: kotonote-recorder --session-dir <dir> [--segment-seconds 600] [--sample-rate 16000] [--device-uid <uid>] [--simulate-wav <path>]\n", stderr)
     exit(2)
@@ -698,6 +964,10 @@ let deviceUID = args["device-uid"]
 let simulateWav = args["simulate-wav"]
 let speed = Double(args["speed"] ?? "1.0") ?? 1.0
 let maxSeconds = args["max-seconds"].flatMap { Double($0) }
+let heartbeatFile = args["heartbeat-file"]
+let heartbeatTimeout = Double(args["heartbeat-timeout-sec"] ?? "3600") ?? 3600
+
+Telemetry.shared.makeNonBlocking()
 
 // Write PID file and acquire exclusive flock so two recorders can never corrupt one session
 let pidPath = (sessionDir as NSString).appendingPathComponent("recorder.pid")
@@ -746,6 +1016,19 @@ sigTermSource.setEventHandler { triggerStop() }
 sigIntSource.resume()
 sigTermSource.resume()
 
+// Capture outlives a backend crash on purpose, but must not run forever if nothing ever comes back for it
+let heartbeatTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+if let heartbeatFile {
+    let launchedAt = Date().timeIntervalSince1970
+    heartbeatTimer.schedule(deadline: .now() + 5, repeating: 5)
+    heartbeatTimer.setEventHandler {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: heartbeatFile)
+        let beat = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        if Date().timeIntervalSince1970 - max(beat, launchedAt) > heartbeatTimeout { triggerStop() }
+    }
+    heartbeatTimer.resume()
+}
+
 if let simPath = simulateWav {
     do {
         try runSimulatedWav(path: simPath, writer: writer, sampleRate: sampleRate, speed: speed) {
@@ -763,6 +1046,7 @@ if let simPath = simulateWav {
 // Request microphone permission if not determined
 let authStatus = AVCaptureDevice.authorizationStatus(for: .audio)
 if authStatus == .notDetermined {
+    emitJSON(["type": "awaiting_permission"])
     let permSem = DispatchSemaphore(value: 0)
     var granted = false
     AVCaptureDevice.requestAccess(for: .audio) { ok in
@@ -784,14 +1068,7 @@ if authStatus == .notDetermined {
 }
 
 let recorder = LiveMicRecorder(writer: writer, sampleRate: sampleRate, deviceUID: deviceUID)
-do {
-    try recorder.start()
-} catch {
-    emitError("Failed to start microphone recorder: \(error.localizedDescription)")
-    _ = writer.stop()
-    try? FileManager.default.removeItem(atPath: pidPath)
-    exit(1)
-}
+recorder.start()
 
 if let maxSec = maxSeconds, maxSec > 0 {
     DispatchQueue.global().asyncAfter(deadline: .now() + maxSec) {
