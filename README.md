@@ -53,7 +53,7 @@
 
 ### 1. 克隆仓库并安装 Python 后端依赖
 ```bash
-git clone https://github.com/<your-username>/kotonote.git
+git clone https://github.com/3361799-crypto/kotonote.git
 cd kotonote
 
 # 创建后端虚拟环境并安装锁定依赖
