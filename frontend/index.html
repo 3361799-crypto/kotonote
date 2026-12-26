@@ -169,6 +169,7 @@
             疑难词句本 <span id="lookup-count-badge" class="count-pill">0</span>
           </button>
           <button class="tab-btn" data-tab="summary">课堂笔记</button>
+          <button class="tab-btn mac-only" data-tab="deeptutor">🎓 DeepTutor</button>
         </div>
 
         <!-- Tab 1: Active AI Lookup Detail -->
@@ -275,6 +276,37 @@
             </p>
           </div>
           <div id="summary-body" class="markdown-body summary-body hidden"></div>
+        </div>
+
+        <!-- Tab 4: Embedded Open DeepTutor Workspace -->
+        <div id="tab-deeptutor" class="tab-panel dt-embed-panel">
+          <div class="summary-toolbar dt-embed-toolbar">
+            <div class="dt-embed-status">
+              <span id="dt-embed-dot" class="dot dot-idle"></span>
+              <span id="dt-embed-status-text">点击载入本机 Open DeepTutor</span>
+            </div>
+            <div class="summary-toolbar-right">
+              <button id="btn-dt-embed-sync" class="primary-btn small" title="同步本课笔记/题目/作业或配置双向 MCP">🚀 同步本课 / MCP</button>
+              <button id="btn-dt-embed-reload" class="ghost-btn small" title="刷新内嵌 DeepTutor 页面">🔄 刷新</button>
+              <button id="btn-dt-embed-open-app" class="ghost-btn small" title="唤起独立 Open DeepTutor 桌面窗口（快捷键 ⌘D）">🪟 独立窗口</button>
+            </div>
+          </div>
+
+          <div id="dt-embed-offline" class="empty-state compact">
+            <div class="empty-icon">🎓</div>
+            <h3>在 KotoNote 里直接打开 Open DeepTutor</h3>
+            <p>
+              左屏看日语课原话与原声回听，右屏直接用 DeepTutor 刷题、查跨课知识图谱、问长期记忆导师。<br />
+              当前尚未检测到运行中的 DeepTutor（<code>127.0.0.1:18801</code>）。
+            </p>
+            <div class="empty-actions">
+              <button id="btn-dt-embed-launch" class="primary-btn small">🚀 一键启动并内嵌打开 DeepTutor</button>
+              <button id="btn-dt-embed-retry" class="ghost-btn small">🔄 重新检测</button>
+            </div>
+            <div id="dt-embed-launch-hint" class="muted-hint" style="margin-top:8px;font-size:12px;"></div>
+          </div>
+
+          <iframe id="dt-embed-frame" class="dt-embed-frame hidden" title="Open DeepTutor 内嵌工作区" allow="clipboard-read; clipboard-write"></iframe>
         </div>
       </section>
     </main>

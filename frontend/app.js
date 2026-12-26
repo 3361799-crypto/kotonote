@@ -414,6 +414,9 @@ function switchTab(tabName) {
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
   });
+  if (tabName === "deeptutor") {
+    refreshDeepTutorEmbed(false);
+  }
 }
 
 // --- Transcript Rendering & Windowed DOM (Supports 4+ Hours Smoothly) ---
@@ -3293,6 +3296,95 @@ document.getElementById("btn-copy-ipad-url")?.addEventListener("click", async ()
 // --- DeepTutor Integration Hub ---
 
 let dtLastProbe = null;
+let dtEmbedLoadedUrl = "";
+
+function openDeepTutorNativeWindow() {
+  if (!postNative("openDeepTutorApp")) {
+    api("/api/deeptutor/launch", { method: "POST" }).catch(() => {});
+  }
+}
+
+async function refreshDeepTutorEmbed(forceReload = false) {
+  const dot = document.getElementById("dt-embed-dot");
+  const stText = document.getElementById("dt-embed-status-text");
+  const offlineBox = document.getElementById("dt-embed-offline");
+  const frame = document.getElementById("dt-embed-frame");
+  const hint = document.getElementById("dt-embed-launch-hint");
+  if (!frame || !offlineBox) return;
+
+  if (stText) stText.textContent = "正在检测本机 Open DeepTutor…";
+  try {
+    const dtCfg = state.settings?.deeptutor || {};
+    const qs = dtCfg.base_url ? `?base_url=${encodeURIComponent(dtCfg.base_url)}` : "";
+    const info = await api(`/api/deeptutor/status${qs}`);
+    dtLastProbe = info;
+    if (info.online) {
+      const targetUrl = info.web_url || "http://127.0.0.1:18802";
+      if (dot) dot.className = "dot dot-ok";
+      if (stText) stText.textContent = `Open DeepTutor 已连接（${targetUrl}）`;
+      offlineBox.classList.add("hidden");
+      frame.classList.remove("hidden");
+      if (forceReload || dtEmbedLoadedUrl !== targetUrl) {
+        dtEmbedLoadedUrl = targetUrl;
+        frame.src = targetUrl;
+      }
+      if (hint) hint.textContent = "";
+    } else {
+      if (dot) dot.className = "dot dot-warn";
+      if (stText) stText.textContent = "Open DeepTutor 当前未运行";
+      frame.classList.add("hidden");
+      offlineBox.classList.remove("hidden");
+      if (hint) hint.textContent = info.error || "";
+    }
+  } catch (err) {
+    if (dot) dot.className = "dot dot-warn";
+    if (stText) stText.textContent = "检测 DeepTutor 失败";
+    frame.classList.add("hidden");
+    offlineBox.classList.remove("hidden");
+    if (hint) hint.textContent = err.message;
+  }
+}
+
+document.getElementById("btn-dt-embed-sync")?.addEventListener("click", openDeepTutorModal);
+document.getElementById("btn-dt-embed-reload")?.addEventListener("click", () => refreshDeepTutorEmbed(true));
+document.getElementById("btn-dt-embed-retry")?.addEventListener("click", () => refreshDeepTutorEmbed(true));
+document.getElementById("btn-dt-embed-open-app")?.addEventListener("click", openDeepTutorNativeWindow);
+
+document.getElementById("btn-dt-embed-launch")?.addEventListener("click", async () => {
+  const btn = document.getElementById("btn-dt-embed-launch");
+  const hint = document.getElementById("dt-embed-launch-hint");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/deeptutor/launch", { method: "POST" });
+    if (!res.ok) {
+      if (hint) hint.textContent = res.error || "启动 Open DeepTutor 失败";
+      return;
+    }
+    if (hint) hint.textContent = "正在启动 Open DeepTutor，等待本地服务就绪（约 5–12 秒）…";
+    for (let i = 0; i < 15; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const dtCfg = state.settings?.deeptutor || {};
+      const qs = dtCfg.base_url ? `?base_url=${encodeURIComponent(dtCfg.base_url)}` : "";
+      const info = await api(`/api/deeptutor/status${qs}`);
+      if (info.online) {
+        await refreshDeepTutorEmbed(true);
+        return;
+      }
+    }
+    if (hint) hint.textContent = "启动耗时较长，若 Open DeepTutor 已打开请点右侧「🔄 重新检测」。";
+  } catch (err) {
+    if (hint) hint.textContent = `启动失败：${err.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+document.getElementById("btn-dt-open-web")?.addEventListener("click", (e) => {
+  const href = e.currentTarget?.getAttribute("href") || "http://127.0.0.1:18802";
+  if (postNative("openExternalURL", { url: href })) {
+    e.preventDefault();
+  }
+});
 
 function renderDeepTutorStatus(info) {
   dtLastProbe = info || null;

@@ -114,6 +114,8 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         winMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         winMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         winMenu.addItem(withTitle: "切换窗口置顶", action: #selector(toggleAlwaysOnTop), keyEquivalent: "t")
+        winMenu.addItem(NSMenuItem.separator())
+        winMenu.addItem(withTitle: "打开 Open DeepTutor", action: #selector(openDeepTutorApp), keyEquivalent: "d")
         winItem.submenu = winMenu
         mainMenu.addItem(winItem)
 
@@ -132,6 +134,7 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         menu.addItem(statusMenuLabel)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "显示 KotoNote 主窗口", action: #selector(showMainWindow), keyEquivalent: "")
+        menu.addItem(withTitle: "🎓 打开 Open DeepTutor", action: #selector(openDeepTutorApp), keyEquivalent: "")
         pinMenuItem = NSMenuItem(title: "窗口置顶", action: #selector(toggleAlwaysOnTop), keyEquivalent: "")
         menu.addItem(pinMenuItem)
         menu.addItem(withTitle: "在 Finder 中打开课程目录", action: #selector(openDataFolder), keyEquivalent: "")
@@ -159,6 +162,18 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         let path = currentSessionPath ?? (NSHomeDirectory() + "/Library/Application Support/KotoNote/sessions")
         try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    @objc private func openDeepTutorApp() {
+        let appPath = "/Applications/Open DeepTutor.app"
+        if FileManager.default.fileExists(atPath: appPath) {
+            let url = URL(fileURLWithPath: appPath)
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+        } else if let webURL = URL(string: "http://127.0.0.1:18802") {
+            NSWorkspace.shared.open(webURL)
+        }
     }
 
     // MARK: - Main Window & WKWebView
@@ -555,6 +570,15 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         panel.beginSheetModal(for: window) { completionHandler($0 == .OK ? panel.urls : nil) }
     }
 
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        // Open target="_blank" links (such as DeepTutor web UI) cleanly in the default browser
+        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
+    }
+
     // MARK: - WKWebView White-Screen Auto Recovery
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -582,6 +606,17 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
                 NSWorkspace.shared.open(URL(fileURLWithPath: path))
             } else {
                 openDataFolder()
+            }
+
+        case "openDeepTutorApp":
+            openDeepTutorApp()
+
+        case "openExternalURL":
+            if let raw = body["url"] as? String,
+               let url = URL(string: raw),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                NSWorkspace.shared.open(url)
             }
 
         case "saveMarkdown":

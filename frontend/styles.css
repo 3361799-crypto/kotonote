@@ -1957,6 +1957,32 @@ body.hide-furigana ruby rt {
   background: var(--accent-soft);
   transition: background 0.6s ease, box-shadow 0.6s ease;
 }
+.dt-embed-panel {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.dt-embed-toolbar {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 0;
+  flex-shrink: 0;
+}
+.dt-embed-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+.dt-embed-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: none;
+  background: var(--surface);
+}
 @media (max-width: 720px) {
   .dt-sync-grid { grid-template-columns: 1fr; }
 }
