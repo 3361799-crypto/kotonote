@@ -27,65 +27,82 @@ QUIET = {40, 41, 42, 90, 91, 92}
 
 
 def hear(pcm):
+    vals = np.rint(np.abs(pcm) * 32768.0).astype(np.int32)
+    tags = vals[(vals >= 1007) & ((vals - 1000) % 20 == 7)]
     out = ""
-    for i in range(0, len(pcm), SR):
-        level = round(float(np.abs(pcm[i : i + SR]).mean()) * 32768)
-        if level:
-            sec = (level - 1000) // 20
-            out += f"<{sec}>" + ("。" if sec % 7 == 0 else "")
+    for v in tags.tolist():
+        sec = (v - 1007) // 20
+        out += f"<{sec}>" + ("。" if sec % 7 == 0 else "")
     return out
 
 
 class FakeSession:
-    """Behaves like mlx-qwen3-asr: one growing window, cut by itself with some audio carried over."""
+    """Behaves like mlx-qwen3-asr clean-final transcribe() with injectable phase failures."""
 
-    def __init__(self, fail):
+    def __init__(self, fail, get_phase):
         self.fail = fail
-
-    def init_streaming(self, **_):
-        return SimpleNamespace(
-            audio_accum=np.zeros(0, np.float32), buffer=np.zeros(0, np.float32), committed_text="", window_text="", text=""
-        )
-
-    def feed_audio(self, pcm, st):
-        self.fail("feed")
-        if len(st.audio_accum) + len(pcm) > 20 * SR:
-            cut = len(st.audio_accum) - 2 * SR
-            st.committed_text += hear(st.audio_accum[:cut])
-            st.audio_accum = st.audio_accum[cut:]
-        st.audio_accum = np.concatenate([st.audio_accum, pcm])
-        st.window_text = hear(st.audio_accum)
-        st.text = st.committed_text + st.window_text
-        return st
-
-    def finish_streaming(self, st):
-        self.fail("finish")
-        return st
+        self.get_phase = get_phase
 
     def transcribe(self, audio, **_):
-        self.fail("offline")
+        self.fail(self.get_phase())
         return SimpleNamespace(text=hear(audio[0]))
 
 
 class FakeEngine(LocalQwen3ASREngine):
     def __init__(self, fail):
         super().__init__()
-        self.fail = fail
+        self._fail_fn = fail
+        self._phase = "feed"
 
     def _load_sync(self, model_id):
         if self._loaded_model_id != model_id:
             self._finish_window_before_switch()
-            self._session, self._loaded_model_id = FakeSession(self.fail), model_id
+            self._session = FakeSession(self._fail_fn, lambda: self._phase)
+            self._loaded_model_id = model_id
         return {"ok": True}
+
+    def _decode_step(self, *args, **kwargs):
+        prev = self._phase
+        self._phase = "feed"
+        try:
+            return super()._decode_step(*args, **kwargs)
+        finally:
+            self._phase = prev
+
+    def _flush_window(self, *args, **kwargs):
+        prev = self._phase
+        self._phase = "finish"
+        try:
+            return super()._flush_window(*args, **kwargs)
+        finally:
+            self._phase = prev
+
+    def _offline_sync(self, *args, **kwargs):
+        prev = self._phase
+        self._phase = "offline"
+        try:
+            return super()._offline_sync(*args, **kwargs)
+        finally:
+            self._phase = prev
 
 
 def write_recording(sdir: Path, seconds: int):
     audio = sdir / "audio"
     audio.mkdir(parents=True, exist_ok=True)
-    levels = [0 if s in QUIET else 1000 + 20 * s for s in range(seconds)]
+    # 400 Hz square wave passes the 120 Hz HPF cleanly; midpoint sample carries a unique +7 tag
+    sign = np.where((np.arange(SR) // 20) % 2 == 0, 1, -1).astype(np.int32)
+    chunks = []
+    for s in range(seconds):
+        if s in QUIET:
+            chunks.append(np.zeros(SR, dtype="<i2"))
+        else:
+            amp = 1000 + 20 * s
+            buf = (sign * amp).astype("<i2")
+            buf[SR // 2] = amp + 7
+            chunks.append(buf)
     with wave.open(str(audio / "part_0000.wav"), "wb") as w:
         w.setnchannels(1), w.setsampwidth(2), w.setframerate(SR)
-        w.writeframes(np.repeat(np.array(levels, "<i2"), SR).tobytes())
+        w.writeframes(np.concatenate(chunks).tobytes())
     part = {"index": 0, "filename": "part_0000.wav", "start_sample": 0, "num_samples": seconds * SR}
     (audio / "manifest.json").write_text(
         json.dumps({"sample_rate": SR, "total_samples": seconds * SR, "parts": [part], "recording": False})

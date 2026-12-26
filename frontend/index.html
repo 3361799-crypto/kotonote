@@ -25,8 +25,9 @@
         <!-- Recording & Audio Level -->
         <div id="metric-rec" class="metric-pill" title="独立录音守护状态">
           <span id="rec-dot" class="dot dot-idle"></span>
+          <span id="rec-source-badge" class="source-badge" title="当前收音来源">🎙️ 麦克风</span>
           <span id="rec-timer" class="mono">00:00:00</span>
-          <div class="level-meter" title="麦克风实时音量">
+          <div class="level-meter" title="实时收音音量">
             <div id="level-bar" class="level-bar"></div>
           </div>
           <span id="rec-saved" class="metric-sub">未开录</span>
@@ -141,13 +142,14 @@
           ↓ 回到实时 <span id="pending-new-count"></span>
         </button>
 
-        <!-- Bottom Mini Audio Playback Bar -->
+        <!-- Bottom Full-Session Audio Playback Bar -->
         <div id="audio-bar" class="audio-bar hidden">
           <div class="audio-bar-info">
-            <span class="audio-bar-tag">原声回听</span>
+            <span class="audio-bar-tag">全课原声</span>
             <span id="audio-bar-label" class="mono">00:00:00</span>
           </div>
-          <audio id="audio-player" controls preload="none"></audio>
+          <audio id="audio-player" controls preload="metadata"></audio>
+          <button id="btn-audio-rate" class="ghost-btn small mono" title="切换回放倍速（1.0× / 1.25× / 1.5× / 2.0× / 0.8×）">1.0×</button>
           <button id="btn-close-audio" class="text-btn">关闭</button>
         </div>
       </section>
@@ -389,6 +391,34 @@
               <input id="lesson-topic-input" type="text" placeholder="如 授受动词 / 出会い" />
             </label>
           </div>
+          <div id="lesson-capture-section" class="capture-section">
+            <div class="capture-section-label">收音来源（面授 / 网课内录一键切换）</div>
+            <div class="capture-mode-group" role="radiogroup" aria-label="收音来源">
+              <button type="button" class="capture-mode-btn active" data-source="mic">
+                <span class="cm-title">🎙️ 麦克风</span>
+                <span class="cm-desc">面授教室收音</span>
+              </button>
+              <button type="button" class="capture-mode-btn" data-source="system">
+                <span class="cm-title">🔊 系统内录</span>
+                <span class="cm-desc">网课/会议/视频</span>
+              </button>
+              <button type="button" class="capture-mode-btn" data-source="system_and_mic">
+                <span class="cm-title">🎙️+🔊 混录</span>
+                <span class="cm-desc">内录+自己发言</span>
+              </button>
+            </div>
+            <div id="lesson-app-wrap" class="capture-app-wrap hidden">
+              <div class="capture-app-row">
+                <select id="lesson-capture-app" style="flex:1">
+                  <option value="">全部系统声音（推荐，自动排除 KotoNote 自身）</option>
+                </select>
+                <button type="button" id="btn-refresh-lesson-apps" class="ghost-btn small" title="刷新当前正在运行的应用列表">刷新</button>
+              </div>
+              <div class="muted-hint" style="font-size:11.5px;margin-top:4px;">
+                macOS 原生内录，免装虚拟声卡；首次使用时请在系统弹窗中允许「系统音频录制（System Audio Recording Only）」。
+              </div>
+            </div>
+          </div>
           <div class="naming-preview">
             <div>界面显示：<strong id="lesson-preview-title">第23课</strong></div>
             <div>云盘文件夹：<code id="lesson-preview-folder">第023课_2026-12-22</code></div>
@@ -462,8 +492,22 @@
         <div class="settings-body">
           <!-- Section 1: Pure Offline Local ASR -->
           <div class="settings-section">
-            <h4>1. 本地语音转写（纯本机离线，全程不上传课堂音频）</h4>
+            <h4>1. 本地语音转写与收音来源（纯本机离线，全程不上传课堂音频）</h4>
             <div class="form-grid">
+              <label>
+                <span>默认收音来源</span>
+                <select id="set-asr-capture-source">
+                  <option value="mic">🎙️ 麦克风（面授课堂）</option>
+                  <option value="system">🔊 纯系统内录（网课 / 视频 / 会议）</option>
+                  <option value="system_and_mic">🎙️+🔊 系统内录 + 麦克风混录（互动网课）</option>
+                </select>
+              </label>
+              <label id="set-asr-app-field">
+                <span>系统内录目标应用（留空录全部系统声音）</span>
+                <select id="set-asr-capture-app">
+                  <option value="">全部系统声音（推荐，自动排除 KotoNote 自身）</option>
+                </select>
+              </label>
               <label>
                 <span>本地识别主模型</span>
                 <select id="set-asr-local-model">
@@ -519,18 +563,35 @@
             </label>
             <div class="form-grid">
               <label>
-                <span>实时改写与注音模型</span>
+                <span>实时自动改写模型（追求极速）</span>
                 <select id="set-proofread-model-select"></select>
               </label>
               <label>
                 <span>实时改写推理强度</span>
                 <select id="set-proofread-effort">
-                  <option value="none">极速（none）</option>
-                  <option value="low">低（low · 推荐）</option>
-                  <option value="medium">中（medium）</option>
-                  <option value="high">高（high）</option>
+                  <option value="low">低（low · 增量直推最快推荐）</option>
+                  <option value="none">极速（自动映射 low · 最快）</option>
+                  <option value="medium">中（medium · 思考较慢）</option>
+                  <option value="high">高（high · 较慢）</option>
                 </select>
               </label>
+              <label>
+                <span>手动「🔄 重改」模型（专攻疑难句）</span>
+                <select id="set-reproofread-model-select"></select>
+              </label>
+              <label>
+                <span>手动「🔄 重改」推理强度</span>
+                <select id="set-reproofread-effort">
+                  <option value="none">极速（none）</option>
+                  <option value="low">低（low）</option>
+                  <option value="medium">中（medium · 旗舰均衡推荐）</option>
+                  <option value="high">高（high · 深度还原）</option>
+                  <option value="xhigh">超高（xhigh）</option>
+                </select>
+              </label>
+              <div class="span-2 muted-hint" style="font-size:11.5px;margin-top:-4px;">
+                ⚡ 黄金搭配：<strong>实时自动改写</strong>用 Hydrogen + 极速/低（2–4 秒秒出）；遇到漏改或听偏的硬骨头再点 <strong>「🔄 重改」</strong>，由独立常驻的 Neon + 中/高强度深度精修，互不排队阻塞。
+              </div>
               <label>
                 <span>划词与追问模型</span>
                 <select id="set-lookup-model-select"></select>
@@ -603,6 +664,72 @@
       </div>
     </div>
 
+    <!-- Token & Antigravity Quota Usage Modal -->
+    <div id="usage-modal" class="modal-backdrop hidden">
+      <div class="modal-card modal-wide">
+        <div class="modal-header">
+          <h3>📊 本课 Token 消耗与反重力账号额度</h3>
+          <button class="text-btn close-modal" data-close="usage-modal">关闭</button>
+        </div>
+        <div class="settings-body">
+          <div class="settings-section">
+            <div class="usage-section-head">
+              <h4>1. 本节课 AI Token 消耗明细（按任务统计，随课程持久化）</h4>
+              <span id="usage-cache-pill" class="count-pill">缓存命中率 --</span>
+            </div>
+            <div class="usage-kpi-grid">
+              <div class="usage-kpi">
+                <div class="usage-kpi-label">总调用次数</div>
+                <div id="usage-kpi-calls" class="usage-kpi-val mono">0</div>
+              </div>
+              <div class="usage-kpi">
+                <div class="usage-kpi-label">新输入 Token</div>
+                <div id="usage-kpi-input" class="usage-kpi-val mono">0</div>
+              </div>
+              <div class="usage-kpi">
+                <div class="usage-kpi-label">缓存命中 Token</div>
+                <div id="usage-kpi-cache" class="usage-kpi-val mono">0</div>
+              </div>
+              <div class="usage-kpi">
+                <div class="usage-kpi-label">输出 / 思考 Token</div>
+                <div id="usage-kpi-output" class="usage-kpi-val mono">0 / 0</div>
+              </div>
+            </div>
+            <table class="usage-table">
+              <thead>
+                <tr>
+                  <th>任务</th>
+                  <th>次数</th>
+                  <th>新输入</th>
+                  <th>缓存命中</th>
+                  <th>输出（含思考）</th>
+                  <th>耗时</th>
+                  <th>最近模型</th>
+                </tr>
+              </thead>
+              <tbody id="usage-task-tbody"></tbody>
+            </table>
+            <p class="muted-hint" style="margin:8px 0 0;font-size:11.5px;">
+              💡 实时改写已启用<strong>纯增量直推</strong>（常驻 20 轮会话，首轮发规则+讲义，后续只发新增字幕），大幅提高「缓存命中 Token」占比并降低额度消耗。
+            </p>
+          </div>
+
+          <div class="settings-section">
+            <div class="usage-section-head">
+              <h4>2. 反重力账号实时剩余额度（来自 <code>agy usage</code>）</h4>
+              <button id="btn-refresh-quota" class="ghost-btn small">🔄 刷新账号额度</button>
+            </div>
+            <div id="usage-quota-status" class="muted-hint" style="font-size:12px;">正在读取账号额度…</div>
+            <div id="usage-quota-groups" class="quota-groups"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <span class="muted-hint">额度按各模型组（Gemini / Claude &amp; GPT）的 5 小时与每周窗口独立统计</span>
+          <button class="primary-btn close-modal" data-close="usage-modal">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Sleek macOS Bottom Status Bar -->
     <footer class="statusbar">
       <div class="statusbar-left">
@@ -614,6 +741,10 @@
         </span>
         <span class="status-sep">｜</span>
         <span id="status-ai-label" class="status-item muted-hint">AI · 反重力 CLI</span>
+        <span class="status-sep mac-only">｜</span>
+        <button id="btn-usage-panel" class="status-usage-btn mac-only" title="点击查看本课改写/重改/划词/总结 Token 明细与反重力账号剩余额度">
+          📊 <span id="status-token-text" class="mono">Token 0</span>
+        </button>
       </div>
       <div class="statusbar-right">
         <span class="status-item muted-hint">划词提问 · 点时间回听 · 振假名可切</span>

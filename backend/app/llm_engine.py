@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
 import shutil
-from typing import Any, AsyncIterator, Optional
+import time
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, Optional
 
 import httpx
 
@@ -15,19 +18,29 @@ from .storage import format_ts
 
 PROOFREAD_SYSTEM_PROMPT = """你是一位精通中日双语课堂的【实时字幕校对与日语振假名注音助手】。
 
-你的任务是对一批按编号给出的课堂转写行，同时完成两件事：
-1. **极度克制的错字微调（`text`）**：
-   - 仅修正明显的中文同音错字（如「自签语→自谦语」「祝词→助词」「受受动词→授受动词」）或与本课讲义高度吻合的明显误听词。
-   - **严禁篡改老师故意演示的错误语法例句**（如「×私は先生におっしゃいました」「这个说法不对」）、口语停顿、否定词、数字或正常句子；拿不准时原样保留！
+你的任务是对一批按编号给出的课堂转写行，同时完成三件事：
+1. **极度克制的错字微调 + 强制消除日语罗马音（`text`）**：
+   - **必须将所有日语罗马音转为地道日语假名/汉字（极重要！）**：语音转写常把夹杂在中文里的日语短词输出为罗马音或拼写走样的拉丁字母（例如 `ano simi masen` → `あの、すみません`、`kore ochimashita yo` → `これ落ちましたよ`、`sakihodo` → `先ほど`、`saki` → `さっき`、`otos` → `落とす`、`tasukete kudasai` → `助けてください`、`domo arigatou gozaimashita` → `どうもありがとうございました`、`taskaru` → `助かる`、`he to` → `人（ひと）`、`Chinokono kada de ska` → `中国の方ですか`）。遇到这类日语罗马音或明显的中文谐音误听日语（如 `阿诺西茨雷`、`オチました`、`o七路`、`私密码CM`），**一律必须改写为标准的日语汉字+平假名/片假名，严禁保留日语罗马音**（仅保留真正英文专有名词/缩写如 `J.C.`、`PPT`、`N2`、`AI`）。
+   - 同时修正明显的中文同音错字（如「自签语→自谦语」「绘画→会话」「终极→中级」「祝词→助词」「受受动词→授受动词」「助动词→自动词（结合日语自动词/他动词语境）」）或与本课讲义高度吻合的明显误听词。
+   - **严禁篡改老师故意演示的错误语法例句**（如「×私は先生におっしゃいました」「这个说法不对」）、口语停顿、否定词、数字或正常句子；拿不准的非罗马音原话保持原样！
 2. **精准日语常用汉字振假名注音（`ruby`）**：
-   - `ruby` 去除 `[平假名]` 标注后必须与 `text` **逐字完全一致**。
-   - 仅给句子中的**日语词汇和日语例句里的常用汉字**加 `[平假名]` 标注（例如：`田中[たなか]さんが傘[かさ]を貸[か]してくれました。`、`日语里叫「謙譲語[けんじょうご]」`、`追[お]い越[こ]す`）。
-   - 送假名（おくりがな）必须放在方括号外面（写 `貸[か]して`，不要写 `貸し[かし]て`）。
-   - **绝对不要给简体中文讲解部分加日语假名**（如「今天比较一下」「这里是田中先生」保持纯中文无标注）。
+   - `ruby` 去除 `{汉字|平假名}` 标记恢复纯汉字后，必须与 `text` **逐字完全一致**。
+   - 必须严格使用**花括号+竖线**格式 `{汉字|平假名}`（明确标出起始与结束边界，防止与前面相邻的中文粘连！）：
+     - 例 1：`{田中|たなか}さんが{傘|かさ}を{貸|か}してくれました。`
+     - 例 2：`那和这个{追|お}う能够搭在一起，叫{追|お}い{越|こ}す。`
+     - 例 3：`在日语当中我们会使用到{手帳|てちょう}这两个汉字，日语里叫「{謙譲語|けんじょうご}」。`
+     - 例 4：`它是由动词{出|で}る和{会|あ}う复合在一起的。`
+   - 送假名（おくりがな）必须放在花括号外面（写 `{貸|か}して`，不要写 `{貸し|かし}て`）。
+   - **绝对不要给简体中文讲解部分加日语假名**（如「今天比较一下」「追赶就叫」「我们会使用到」保持纯中文无标注）。
+
+3. **智能纠断句（可选字段 `merge_with_prev` / `split_texts`）**：
+   - 如果当前行明显只是上一行被强行切开的**后半句**（例如上一行停在「...的时候呢。」「...的场景设。」「...相遇。」，本行紧接着「进行的一种寒暄...」「相逢，碰见是带有偶然性的。」），给本行加上 `"merge_with_prev": true`（不要删减或跳过任何 `id`，两行仍各自保留原 `id` 返回，程序会自动把它们合并）。
+   - 如果单行里硬塞了 **2 句及以上完全独立的完整句子**（且全行 ≥ 26 字），可额外返回 `"split_texts": ["第一句。", "第二句。"]`（每段文字拼起来须与 `text` 一致，不要改变原意）。
+   - 正常句子无需填这两个字段（默认 `merge_with_prev: false`、`split_texts: []`）。
 
 【严格输出格式】
 只输出一个合法 JSON 数组，不要任何 Markdown 代码块或额外解释。数组长度、顺序与每项 `id` 必须与输入完全一致：
-[{"id": 12, "text": "修正后的纯文本", "ruby": "带日语漢字[かんじ]注音的文本"}]
+[{"id": 12, "text": "修正后的纯文本", "ruby": "带日语{漢字|かんじ}注音的文本", "merge_with_prev": false, "split_texts": []}]
 """
 
 
@@ -44,11 +57,25 @@ class AgyPersistentSession:
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._key: tuple[str, str, str] = ("", "", "")
         self._turns: int = 0
+        self._last_cum_usage: dict[str, int] = {}
+
+    @property
+    def turns(self) -> int:
+        return self._turns
+
+    def is_warm_for(self, exe: str, chosen_model: str, cli_effort: str) -> bool:
+        return (
+            self._proc is not None
+            and self._proc.returncode is None
+            and self._key == (exe, chosen_model, cli_effort)
+            and 0 < self._turns < self.max_turns
+        )
 
     async def close(self) -> None:
         proc = self._proc
         self._proc = None
         self._turns = 0
+        self._last_cum_usage = {}
         if proc and proc.returncode is None:
             try:
                 if proc.stdin:
@@ -100,6 +127,7 @@ class AgyPersistentSession:
         )
         self._key = key
         self._turns = 0
+        self._last_cum_usage = {}
         return self._proc
 
     async def stream_turn(
@@ -110,8 +138,10 @@ class AgyPersistentSession:
         cli_effort: str,
         prompt: str,
         timeout_sec: float = 45.0,
+        on_usage: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> AsyncIterator[str]:
         async with self._lock:
+            t_start = time.time()
             proc = await self._ensure_proc(exe, chosen_model, cli_effort, timeout_sec)
             assert proc.stdin and proc.stdout and proc.stderr
             payload = {
@@ -127,6 +157,15 @@ class AgyPersistentSession:
 
             self._turns += 1
             emitted_any = False
+            step_usage_acc = {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "thinking_tokens": 0,
+                "cache_read_tokens": 0,
+                "total_tokens": 0,
+            }
+            got_step_usage = False
+            step_duration = 0.0
             deadline = asyncio.get_running_loop().time() + timeout_sec
             try:
                 while True:
@@ -159,6 +198,12 @@ class AgyPersistentSession:
                             if delta:
                                 emitted_any = True
                                 yield delta
+                        if str(su.get("state", "")).upper() == "DONE" and isinstance(su.get("usage"), dict):
+                            u = su["usage"]
+                            got_step_usage = True
+                            for k in step_usage_acc:
+                                step_usage_acc[k] += int(u.get(k) or 0)
+                            step_duration += float(su.get("duration_seconds") or 0.0)
                     elif ev_name == "result":
                         res = ev.get("result") or {}
                         status = str(res.get("status", "")).upper()
@@ -170,6 +215,29 @@ class AgyPersistentSession:
                         if full_resp and not emitted_any:
                             emitted_any = True
                             yield full_resp
+                        # Extract exact per-turn usage (step_update DONE is per-turn; result.usage is cumulative)
+                        cum = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+                        if got_step_usage:
+                            turn_usage = dict(step_usage_acc)
+                        elif cum:
+                            turn_usage = {
+                                k: max(0, int(cum.get(k) or 0) - int(self._last_cum_usage.get(k) or 0))
+                                for k in step_usage_acc
+                            }
+                        else:
+                            turn_usage = dict(step_usage_acc)
+                        if cum:
+                            self._last_cum_usage = {k: int(cum.get(k) or 0) for k in step_usage_acc}
+                        if on_usage is not None:
+                            try:
+                                on_usage({
+                                    **turn_usage,
+                                    "provider": "agy",
+                                    "model": chosen_model,
+                                    "duration_sec": round(step_duration or (time.time() - t_start), 2),
+                                })
+                            except Exception:
+                                pass
                         break
                     elif ev_name == "error":
                         err_msg = ev.get("message") or ev.get("error") or str(ev)
@@ -302,12 +370,99 @@ def build_followup_user_prompt(
 class LLMEngine:
     def __init__(self, keychain: KeychainStore) -> None:
         self.keychain = keychain
-        self._lookup_agy = AgyPersistentSession(max_turns=24)
-        self._proofread_agy = AgyPersistentSession(max_turns=24)
+        self._lookup_agy = AgyPersistentSession(max_turns=16)
+        # Keep proofread session alive for 20 incremental turns to maximize Prompt Cache (>85% cache hits!)
+        self._proofread_agy = AgyPersistentSession(max_turns=20)
+        self._proofread_session_sig: tuple[str, str, str, str] = ("", "", "", "")
+        # Dedicated pool for manual deep re-proofread so flagship model never interrupts fast live proofread
+        self._reproofread_agy = AgyPersistentSession(max_turns=12)
+        self._quota_cache: Optional[dict[str, Any]] = None
+        self._quota_cache_ts: float = 0.0
+
+    async def fetch_agy_quota(self, agy_path: str, *, force_refresh: bool = False) -> dict[str, Any]:
+        """Read real Antigravity account quota buckets via `agy usage --json` (30s cache)."""
+        now = time.time()
+        if not force_refresh and self._quota_cache is not None and (now - self._quota_cache_ts) < 30.0:
+            return self._quota_cache
+        exe = agy_path if os.path.exists(agy_path) else (shutil.which("agy") or agy_path)
+        if not os.path.exists(exe):
+            return {"ok": False, "error": f"未找到 Antigravity CLI（agy）：{exe}", "groups": [], "fetched_at": now}
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                exe,
+                "usage",
+                "--json",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+            out_txt = stdout_b.decode("utf-8", errors="ignore").strip()
+            err_txt = stderr_b.decode("utf-8", errors="ignore").strip()
+            if proc.returncode != 0 or not out_txt:
+                return {
+                    "ok": False,
+                    "error": err_txt or out_txt or f"agy usage 返回码 {proc.returncode}",
+                    "groups": [],
+                    "fetched_at": time.time(),
+                }
+            # Extract JSON object cleanly in case of any leading spinner bytes
+            lb = out_txt.find("{")
+            payload = json.loads(out_txt[lb:] if lb >= 0 else out_txt)
+            cmd_data = (payload.get("command") or {}).get("data") or {}
+            groups = []
+            for g in cmd_data.get("groups") or []:
+                buckets = []
+                for b in g.get("buckets") or []:
+                    frac = float(b.get("remaining_fraction") or 0.0)
+                    buckets.append({
+                        "id": str(b.get("id") or ""),
+                        "name": str(b.get("name") or ""),
+                        "window": str(b.get("window") or ""),
+                        "remaining_fraction": frac,
+                        "remaining_pct": round(frac * 100.0, 1),
+                        "reset_time": str(b.get("reset_time") or ""),
+                        "description": str(b.get("description") or ""),
+                    })
+                groups.append({
+                    "name": str(g.get("name") or ""),
+                    "description": str(g.get("description") or ""),
+                    "buckets": buckets,
+                })
+            res = {
+                "ok": True,
+                "description": str(cmd_data.get("description") or ""),
+                "groups": groups,
+                "fetched_at": time.time(),
+            }
+            self._quota_cache = res
+            self._quota_cache_ts = time.time()
+            return res
+        except Exception as e:
+            return {"ok": False, "error": str(e), "groups": [], "fetched_at": time.time()}
+
+    async def warmup_proofread(self, settings: AppSettings) -> None:
+        """Pre-spawn the persistent agy proofread process so the first live batch has zero cold-start delay."""
+        if not settings.asr.enable_realtime_proofread:
+            return
+        exe = settings.agy_path if os.path.exists(settings.agy_path) else (shutil.which("agy") or "")
+        if not exe or not os.path.exists(exe):
+            return
+        chosen_model, cli_effort = self._resolve_agy_model_and_effort(
+            settings.asr.proofread_model or "gemini-4-hydrogen",
+            settings.asr.proofread_effort or "low",
+        )
+        try:
+            async with self._proofread_agy._lock:
+                await self._proofread_agy._ensure_proc(exe, chosen_model, cli_effort, 40.0)
+        except Exception:
+            pass
 
     async def close(self) -> None:
         await self._lookup_agy.close()
         await self._proofread_agy.close()
+        self._proofread_session_sig = ("", "", "", "")
+        await self._reproofread_agy.close()
 
     def resolve_target(self, settings: AppSettings, purpose: str) -> LLMTargetSettings:
         if purpose == "summary" and not settings.summary_follow_lookup:
@@ -317,8 +472,8 @@ class LLMEngine:
     async def test_connection(
         self,
         target: LLMTargetSettings,
-        codex_path: str,
-        agy_path: str = "/Users/yukio/.local/bin/agy",
+        codex_path: str = "",
+        agy_path: str = "",
     ) -> dict[str, Any]:
         chunks: list[str] = []
         try:
@@ -346,6 +501,7 @@ class LLMEngine:
         system_prompt: str,
         user_prompt: str,
         timeout_sec: float = 90.0,
+        on_usage: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> AsyncIterator[tuple[str, str, str]]:
         """Yields (delta_text, active_provider, active_model). Falls back if configured."""
         primary = self.resolve_target(settings, purpose)
@@ -358,6 +514,7 @@ class LLMEngine:
                 codex_path=settings.codex_path,
                 agy_path=settings.agy_path,
                 timeout_sec=timeout_sec,
+                on_usage=on_usage,
             ):
                 emitted = True
                 yield delta, primary.provider, primary.model or default_model(primary.provider)
@@ -374,6 +531,7 @@ class LLMEngine:
                 codex_path=settings.codex_path,
                 agy_path=settings.agy_path,
                 timeout_sec=timeout_sec,
+                on_usage=on_usage,
             ):
                 yield delta, fb.provider, fb.model or default_model(fb.provider)
 
@@ -383,10 +541,13 @@ class LLMEngine:
         target: LLMTargetSettings,
         system_prompt: str,
         user_prompt: str,
-        codex_path: str = "/Users/yukio/bin/codex",
-        agy_path: str = "/Users/yukio/.local/bin/agy",
+        codex_path: str = "",
+        agy_path: str = "",
         timeout_sec: float = 90.0,
+        on_usage: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> AsyncIterator[str]:
+        codex_path = codex_path or shutil.which("codex") or str(Path.home() / "bin" / "codex")
+        agy_path = agy_path or shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
         provider = (target.provider or "dashscope").lower()
         effort = (getattr(target, "reasoning_effort", "") or "").strip().lower()
         if provider == "agy":
@@ -397,6 +558,7 @@ class LLMEngine:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 timeout_sec=timeout_sec,
+                on_usage=on_usage,
             ):
                 yield delta
             return
@@ -632,8 +794,9 @@ class LLMEngine:
             allowed = families[base]
             desired = eff or embedded_eff or "low"
             if desired == "none":
-                mapped_suffix = "low"
-                cli_effort = "none"
+                # gemini-4-* and claude-5-5 do not accept --effort none; map safely to lightest valid effort ("low")
+                mapped_suffix = allowed[0]
+                cli_effort = allowed[0]
             elif desired in allowed:
                 mapped_suffix = desired
                 cli_effort = desired
@@ -645,7 +808,7 @@ class LLMEngine:
                 cli_effort = allowed[0]
             return f"{base}-{mapped_suffix}", cli_effort
 
-        return raw_model, eff if eff in ("none", "low", "medium", "high", "xhigh") else ""
+        return raw_model, eff if eff in ("low", "medium", "high", "xhigh") else ""
 
     async def _stream_agy(
         self,
@@ -657,6 +820,8 @@ class LLMEngine:
         user_prompt: str,
         timeout_sec: float,
         pool: str = "lookup",
+        persistent_prompt_override: Optional[str] = None,
+        on_usage: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> AsyncIterator[str]:
         exe = agy_path if os.path.exists(agy_path) else (shutil.which("agy") or agy_path)
         if not os.path.exists(exe):
@@ -669,17 +834,23 @@ class LLMEngine:
         )
         chosen_model, cli_effort = self._resolve_agy_model_and_effort(model, reasoning_effort)
 
-        # Try persistent bidirectional stream-json session first for lower warm-turn latency;
-        # fall back to clean single-shot `agy -p` if persistent pipe encounters protocol error.
-        sess = self._proofread_agy if pool == "proofread" else self._lookup_agy
+        # Try persistent bidirectional stream-json session first for lower warm-turn latency & Prompt Cache hits;
+        # fall back to clean single-shot `agy -p` with full combined_prompt if persistent pipe hits a protocol error.
+        if pool == "proofread":
+            sess = self._proofread_agy
+        elif pool == "reproofread":
+            sess = self._reproofread_agy
+        else:
+            sess = self._lookup_agy
         emitted_persistent = False
         try:
             async for delta in sess.stream_turn(
                 exe=exe,
                 chosen_model=chosen_model,
                 cli_effort=cli_effort,
-                prompt=combined_prompt,
+                prompt=persistent_prompt_override if persistent_prompt_override is not None else combined_prompt,
                 timeout_sec=timeout_sec,
+                on_usage=on_usage,
             ):
                 emitted_persistent = True
                 yield delta
@@ -688,9 +859,10 @@ class LLMEngine:
             err_lower = str(persist_err).lower()
             if emitted_persistent or "登录已过期" in str(persist_err) or "authentication" in err_lower or "region" in err_lower:
                 raise persist_err
-            # Single-shot fallback
+            # Single-shot fallback always uses the full combined_prompt
             pass
 
+        t_start = time.time()
         cmd = [
             exe,
             "--output-format",
@@ -756,6 +928,21 @@ class LLMEngine:
                     if full_resp and not emitted_any:
                         emitted_any = True
                         yield full_resp
+                    if on_usage is not None and isinstance(res.get("usage"), dict):
+                        u = res["usage"]
+                        try:
+                            on_usage({
+                                "input_tokens": int(u.get("input_tokens") or 0),
+                                "output_tokens": int(u.get("output_tokens") or 0),
+                                "thinking_tokens": int(u.get("thinking_tokens") or 0),
+                                "cache_read_tokens": int(u.get("cache_read_tokens") or 0),
+                                "total_tokens": int(u.get("total_tokens") or 0),
+                                "provider": "agy",
+                                "model": chosen_model,
+                                "duration_sec": round(float(res.get("duration_seconds") or (time.time() - t_start)), 2),
+                            })
+                        except Exception:
+                            pass
                 elif ev_name == "error":
                     err_msg = ev.get("message") or ev.get("error") or str(ev)
                     raise RuntimeError(f"Antigravity CLI 错误：{err_msg}")
@@ -803,7 +990,20 @@ class LLMEngine:
             ruby = normalize_ruby_markup(str(item.get("ruby") or ""))
             if not txt:
                 raise ValueError(f"第 {got_id} 行返回空文本")
-            out.append({"id": got_id, "text": txt, "ruby": ruby})
+            merge_prev = bool(item.get("merge_with_prev", False))
+            raw_splits = item.get("split_texts")
+            split_texts: list[str] = []
+            if isinstance(raw_splits, list):
+                split_texts = [str(x).strip() for x in raw_splits if str(x).strip()]
+            out.append(
+                {
+                    "id": got_id,
+                    "text": txt,
+                    "ruby": ruby,
+                    "merge_with_prev": merge_prev,
+                    "split_texts": split_texts,
+                }
+            )
         return out
 
     async def proofread_batch(
@@ -816,41 +1016,89 @@ class LLMEngine:
         handout_terms: list[str],
         handout_excerpt: str = "",
         skip_agy: bool = False,
+        force_deep: bool = False,
+        user_hint: str = "",
+        session_id: str = "",
+        on_usage: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> tuple[list[dict[str, Any]], str]:
-        """Run batch real-time correction + contextual furigana via Antigravity CLI (optional Codex CLI fallback)."""
+        """Run incremental real-time correction + contextual furigana via persistent Antigravity CLI."""
         expected_ids = [int(it["id"]) for it in batch_items]
-        ctx_b = "\n".join(f"- {x}" for x in context_before[-4:] if x.strip()) or "（无）"
-        ctx_a = "\n".join(f"- {x}" for x in context_after[:1] if x.strip()) or "（无）"
+        max_b = 6 if force_deep else 4
+        max_a = 4 if force_deep else 2
+        ctx_b = "\n".join(f"- {x}" for x in context_before[-max_b:] if x.strip()) or "（无）"
+        ctx_a = "\n".join(f"- {x}" for x in context_after[:max_a] if x.strip()) or "（无）"
         terms_line = "、".join(handout_terms[:30]) if handout_terms else "（无）"
         excerpt_block = f"\n【本课讲义节选】\n{handout_excerpt[:500]}\n" if handout_excerpt.strip() else ""
+        deep_note = ""
+        if force_deep:
+            hint_part = f" 学生补充提示：{user_hint.strip()}" if user_hint.strip() else ""
+            deep_note = (
+                "\n【重点重改模式】学生明确指出下方句子仍存在语音识别错词、中文谐音误听日语（如「阿伊萨茨→挨拶」「开开→開会」「挨啥子思路→挨拶する」「招待面→初対面」「带阿五→出会う」）"
+                "或断句/标点不合理。请结合完整前后文与日语发音规律大胆还原老师最可能说的原话，并给所有日语汉字标注精确 `{汉字|平假名}`。"
+                f"{hint_part}\n"
+            )
         input_json = json.dumps(
             [{"id": int(it["id"]), "text": str(it["text"])} for it in batch_items],
             ensure_ascii=False,
         )
         user_prompt = (
-            f"【本课重点日语词表】{terms_line}{excerpt_block}\n"
-            f"【前文参考（最多 4 行，无需输出）】\n{ctx_b}\n\n"
-            f"【后文参考（最多 1 行，无需输出）】\n{ctx_a}\n\n"
+            f"【本课重点日语词表】{terms_line}{excerpt_block}{deep_note}\n"
+            f"【前文参考（最多 {max_b} 行，无需输出）】\n{ctx_b}\n\n"
+            f"【后文参考（最多 {max_a} 行，无需输出）】\n{ctx_a}\n\n"
             f"【待处理字幕批次（请严格按 id 顺序返回等长 JSON 数组）】\n{input_json}"
         )
 
         asr_cfg = settings.asr
+        if force_deep:
+            pr_model = asr_cfg.reproofread_model or "gemini-4-neon"
+            pr_effort = asr_cfg.reproofread_effort or "medium"
+            agy_pool = "reproofread"
+        else:
+            pr_model = asr_cfg.proofread_model or "gemini-4-hydrogen"
+            pr_effort = asr_cfg.proofread_effort or "low"
+            agy_pool = "proofread"
+        # Allow slightly longer timeout when user chose flagship/thinking models so batches don't silently drop
+        is_heavy = any(k in pr_model for k in ("neon", "opus", "orchestrator")) or pr_effort in ("medium", "high", "xhigh")
+        timeout_sec = 48.0 if (is_heavy or force_deep) else 26.0
+
+        # True incremental mode for live proofread: Turn 1 sends system rules + handout;
+        # Turns 2..20 in the same warm session send ONLY the tiny new JSON lines (reusing KV/Prompt Cache!).
+        incremental_prompt: Optional[str] = None
+        if not force_deep and not skip_agy:
+            exe = settings.agy_path if os.path.exists(settings.agy_path) else (shutil.which("agy") or settings.agy_path)
+            chosen_m, cli_eff = self._resolve_agy_model_and_effort(pr_model, pr_effort)
+            handout_sig = hashlib.sha1(f"{terms_line}|{handout_excerpt[:500]}".encode("utf-8")).hexdigest()[:12]
+            cur_sig = (session_id or "", chosen_m, cli_eff, handout_sig)
+            if self._proofread_agy.is_warm_for(exe, chosen_m, cli_eff) and self._proofread_session_sig == cur_sig:
+                after_hint = f"\n后文参考：{ctx_a}" if ctx_a != "（无）" else ""
+                incremental_prompt = (
+                    f"新增字幕（严格沿用首轮规则，将日语罗马音全部转为假名/汉字并标振假名，只返回等长 JSON 数组）：{after_hint}\n{input_json}"
+                )
+            else:
+                if self._proofread_session_sig != cur_sig and self._proofread_agy.turns > 0:
+                    await self._proofread_agy.close()
+                self._proofread_session_sig = cur_sig
+
         if not skip_agy:
             try:
                 acc: list[str] = []
                 async for delta in self._stream_agy(
                     agy_path=settings.agy_path,
-                    model=asr_cfg.proofread_model or "gemini-4-hydrogen",
-                    reasoning_effort=asr_cfg.proofread_effort or "low",
+                    model=pr_model,
+                    reasoning_effort=pr_effort,
                     system_prompt=PROOFREAD_SYSTEM_PROMPT,
                     user_prompt=user_prompt,
-                    timeout_sec=28.0,
-                    pool="proofread",
+                    timeout_sec=timeout_sec,
+                    pool=agy_pool,
+                    persistent_prompt_override=incremental_prompt,
+                    on_usage=on_usage,
                 ):
                     acc.append(delta)
                 parsed = self._parse_proofread_batch_json("".join(acc), expected_ids)
-                return parsed, "反重力 agy"
+                return parsed, "反重力 agy（增量直推）" if incremental_prompt else "反重力 agy"
             except Exception as agy_err:
+                if not force_deep:
+                    self._proofread_session_sig = ("", "", "", "")
                 if not asr_cfg.proofread_fallback_codex:
                     raise agy_err
                 # Optional zero-key Codex CLI fallback if explicitly enabled
@@ -893,6 +1141,7 @@ class LLMEngine:
         missing_ranges: list[dict[str, Any]],
         existing_chunk_cache: dict[str, str],
         on_progress: Any,
+        on_usage: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> tuple[str, dict[str, str], str, str]:
         """Map-Reduce summarization in 30-min chunks with 2-min overlap & checkpoint resume."""
         chunk_window_sec = 1800.0  # 30 minutes
@@ -936,6 +1185,7 @@ class LLMEngine:
                 system_prompt=SUMMARY_REDUCE_SYSTEM_PROMPT,
                 user_prompt=prompt,
                 timeout_sec=150.0,
+                on_usage=on_usage,
             ):
                 used_provider, used_model = prov, mod
                 acc.append(delta)
@@ -969,6 +1219,7 @@ class LLMEngine:
                 system_prompt=SUMMARY_CHUNK_SYSTEM_PROMPT,
                 user_prompt=prompt,
                 timeout_sec=120.0,
+                on_usage=on_usage,
             ):
                 used_provider, used_model = prov, mod
                 acc_blk.append(delta)
@@ -989,6 +1240,7 @@ class LLMEngine:
             system_prompt=SUMMARY_REDUCE_SYSTEM_PROMPT,
             user_prompt=reduce_prompt,
             timeout_sec=180.0,
+            on_usage=on_usage,
         ):
             used_provider, used_model = prov, mod
             final_acc.append(delta)

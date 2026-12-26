@@ -94,10 +94,17 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+const LEGACY_ZH_BOUNDARY = new Set(
+  "这那们么为个说讲给没还较换怎词语课页图师错误对应请举变简听读习练题复记笔录频网" +
+  "击选择划结总归档传释义续业预书标让吗呢吧啥咱谁哪几虽经刚该发问进产机现样长头种" +
+  "从时实动关开的了是把在和与要很都也就才叫到用有会能可每第件项字句"
+);
+
 function renderRubyHtml(rubyText, fallbackPlain) {
   const src = rubyText && String(rubyText).trim() ? String(rubyText) : String(fallbackPlain || "");
   if (!src) return "";
-  const re = /([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+)\[([ぁ-ゖァ-ヶー]+)\]/g;
+  // Match canonical `{漢字|かんじ}` first; also smartly handle legacy `漢字[かんじ]` from older sessions without swallowing preceding Chinese!
+  const re = /\{([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+)\|([ぁ-ゖァ-ヶー]+)\}|([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+)\[([ぁ-ゖァ-ヶー]+)\]/g;
   let out = "";
   let lastIdx = 0;
   let m;
@@ -105,7 +112,30 @@ function renderRubyHtml(rubyText, fallbackPlain) {
     if (m.index > lastIdx) {
       out += escapeHtml(src.slice(lastIdx, m.index));
     }
-    out += `<ruby>${escapeHtml(m[1])}<rt>${escapeHtml(m[2])}</rt></ruby>`;
+    if (m[1] && m[2]) {
+      out += `<ruby>${escapeHtml(m[1])}<rt>${escapeHtml(m[2])}</rt></ruby>`;
+    } else if (m[3] && m[4]) {
+      // Legacy `run[kana]` safeguard: split off any leading Chinese words before the Japanese kanji
+      const run = m[3];
+      const kana = m[4];
+      let cut = 0;
+      for (let i = 0; i < run.length; i++) {
+        if (LEGACY_ZH_BOUNDARY.has(run[i])) cut = i + 1;
+      }
+      let prefix = run.slice(0, cut);
+      let base = run.slice(cut);
+      if (!base) {
+        prefix = run.slice(0, -1);
+        base = run.slice(-1);
+      }
+      const maxK = kana.length <= 2 ? 1 : Math.min(4, Math.max(1, Math.ceil(kana.length / 2)));
+      if (base.length > maxK) {
+        prefix += base.slice(0, base.length - maxK);
+        base = base.slice(base.length - maxK);
+      }
+      if (prefix) out += escapeHtml(prefix);
+      out += `<ruby>${escapeHtml(base)}<rt>${escapeHtml(kana)}</rt></ruby>`;
+    }
     lastIdx = re.lastIndex;
   }
   if (lastIdx < src.length) {
@@ -241,7 +271,11 @@ const state = {
   session: null,
   recording: false,
   segments: [],
+  events: [],
   renderStartIndex: 0,
+  audioLoadedSessionId: null,
+  pendingAudioSeekSec: null,
+  audioRate: 1.0,
   draft: null,
   lookups: [],
   activeLookupId: null,
@@ -250,11 +284,15 @@ const state = {
   settings: null,
   keychainStatus: {},
   devices: [],
+  audioApps: [],
+  captureSource: "mic",
   // Selection freeze & scroll follow state
   autoFollow: true,
   isMouseSelecting: false,
+  isButtonPressing: false,
   selectionFrozen: false,
   pendingSegments: [],
+  pendingUpdatedIds: new Set(),
   pendingDraft: null,
   pendingNewCount: 0,
   // Current popup selection snapshot
@@ -265,6 +303,9 @@ const state = {
   currentHandoutTerms: [],
   showFurigana: true,
   proofreadStatus: null,
+  aiUsage: null,
+  lastQuotaData: null,
+  reproofreadingIds: new Set(),
   expandedConflictIds: new Set(),
   lastPendingJumpIdx: -1,
   lastSeq: 0,
@@ -278,6 +319,7 @@ const state = {
 const el = {
   sessionTitle: document.getElementById("session-title-badge"),
   recDot: document.getElementById("rec-dot"),
+  recSourceBadge: document.getElementById("rec-source-badge"),
   recTimer: document.getElementById("rec-timer"),
   levelBar: document.getElementById("level-bar"),
   recSaved: document.getElementById("rec-saved"),
@@ -286,6 +328,8 @@ const el = {
   asrLag: document.getElementById("asr-lag"),
   asrGap: document.getElementById("asr-gap"),
   statusAiLabel: document.getElementById("status-ai-label"),
+  btnUsagePanel: document.getElementById("btn-usage-panel"),
+  statusTokenText: document.getElementById("status-token-text"),
   diskFree: document.getElementById("disk-free"),
   btnStopOnly: document.getElementById("btn-stop-only"),
   btnStartStop: document.getElementById("btn-start-stop"),
@@ -315,6 +359,7 @@ const el = {
   audioBar: document.getElementById("audio-bar"),
   audioBarLabel: document.getElementById("audio-bar-label"),
   audioPlayer: document.getElementById("audio-player"),
+  btnAudioRate: document.getElementById("btn-audio-rate"),
   btnCloseAudio: document.getElementById("btn-close-audio"),
   popover: document.getElementById("selection-popover"),
   popoverAskRow: document.getElementById("popover-ask-row"),
@@ -385,15 +430,16 @@ function createSegmentNode(seg) {
   const isRefined = seg.status === "refined";
   const isSnapshot = Boolean(seg.image_relpath);
   const isConflict = seg.status === "refine_conflict" && Boolean(seg.refined_candidate);
-  const isBusy = Boolean(state.proofreadStatus?.in_flight_ids?.includes(seg.id));
-  const isExpandedConflict = isConflict && state.expandedConflictIds.has(seg.id);
+  const isReproof = state.reproofreadingIds.has(seg.id);
+  const isBusy = isReproof || Boolean(state.proofreadStatus?.in_flight_ids?.includes(seg.id));
+  if (isReproof) row.classList.add("seg-busy");
   const rawTitle = seg.raw_text && seg.raw_text !== displayText ? `识别原文：${seg.raw_text}` : "";
   const rubySource = !isEdited && seg.ruby_text ? seg.ruby_text : (seg.ruby_text || displayText);
 
   let statusDotHtml = "";
   if (isConflict) {
-    const tip = seg.refine_reason ? `待确认：${seg.refine_reason}（点击展开对照）` : "有改写建议待确认（点击展开对照）";
-    statusDotHtml = `<button class="seg-status-dot dot-pending btn-toggle-conflict" title="${escapeHtml(tip)}" aria-label="展开待确认建议"></button>`;
+    const tip = seg.refine_reason ? `待确认：${seg.refine_reason}` : "有改写建议待确认";
+    statusDotHtml = `<span class="seg-status-dot dot-pending" title="${escapeHtml(tip)}"></span>`;
   } else if (isRefined) {
     statusDotHtml = `<button class="seg-status-dot btn-quick-revert-tip" title="${escapeHtml(rawTitle || "已由反重力实时纠正（点右侧「看原文」可还原）")}">✨</button>`;
   } else if (isBusy) {
@@ -425,11 +471,16 @@ function createSegmentNode(seg) {
       ${isSnapshot ? snapHtml : `<div class="seg-text" ${rawTitle ? `title="${escapeHtml(rawTitle)}"` : ""}></div>`}
       ${
         isConflict
-          ? `<div class="refine-conflict-box ${isExpandedConflict ? "" : "hidden"}">
-               <div>🟠 <strong>待确认建议</strong>（${escapeHtml(seg.refine_reason || "已保留原句防误改")}）：<div class="conflict-cand seg-text"></div></div>
+          ? `<div class="refine-conflict-box">
+               <div class="refine-conflict-head">
+                 <span class="refine-conflict-label">🟠 建议纠正</span>
+                 <span class="refine-conflict-reason">${escapeHtml(seg.refine_reason || "请核对后采纳")}</span>
+               </div>
+               <div class="conflict-cand seg-text"></div>
                <div class="refine-conflict-actions">
                  <button class="primary-btn small btn-accept-refine">采纳建议</button>
                  <button class="ghost-btn small btn-keep-raw">保留原句</button>
+                 <button class="text-btn small btn-reproofread-refine" ${isReproof ? "disabled" : ""} title="结合最新后文再让反重力重新修改一次">${isReproof ? "🔄 改写中…" : "🔄 再改一次"}</button>
                </div>
              </div>`
           : ""
@@ -438,12 +489,15 @@ function createSegmentNode(seg) {
         <div class="seg-tags">
           ${isEdited ? "<span>已校对</span>" : ""}
           ${isRefined ? `<span title="${escapeHtml(rawTitle)}">✨ 已纠正</span>` : ""}
-          ${isConflict ? `<span class="btn-toggle-conflict-tag" style="cursor:pointer;color:#b45309">🟠 待确认</span>` : ""}
+          ${isConflict ? `<span style="color:#b45309">🟠 待确认</span>` : ""}
           ${isBackfilled ? "<span>补转完成</span>" : ""}
         </div>
         <div class="seg-quick-actions">
           <button class="seg-quick-btn" data-quick="sentence">解这句</button>
           <button class="seg-quick-btn" data-quick="vocab">标假名</button>
+          ${!isSnapshot ? `<button class="seg-quick-btn" data-quick="reproofread" ${isReproof ? "disabled" : ""} title="带更完整前后文提交反重力重新纠错与注音">${isReproof ? "🔄 改写中…" : "🔄 重改"}</button>` : ""}
+          ${!isSnapshot ? `<button class="seg-quick-btn" data-quick="merge-prev" title="将本句合并到上一句末尾">⤴ 合并上句</button>` : ""}
+          ${!isSnapshot && displayText.length >= 4 ? `<button class="seg-quick-btn" data-quick="split" title="在指定位置把本句拆分为两句">✂️ 拆分</button>` : ""}
           ${!isSnapshot ? `<button class="seg-quick-btn" data-quick="edit">改错字</button>` : ""}
           ${isRefined && seg.raw_text ? `<button class="seg-quick-btn" data-quick="revert">看原文</button>` : ""}
         </div>
@@ -465,21 +519,17 @@ function createSegmentNode(seg) {
   if (isConflict) {
     const candEl = row.querySelector(".conflict-cand");
     candEl.innerHTML = renderRubyHtml(seg.refined_ruby_candidate, seg.refined_candidate);
-    const box = row.querySelector(".refine-conflict-box");
-    const toggleBox = () => {
-      const nowHidden = box.classList.toggle("hidden");
-      if (nowHidden) state.expandedConflictIds.delete(seg.id);
-      else state.expandedConflictIds.add(seg.id);
-    };
-    row.querySelector(".btn-toggle-conflict")?.addEventListener("click", toggleBox);
-    row.querySelector(".btn-toggle-conflict-tag")?.addEventListener("click", toggleBox);
-    row.querySelector(".btn-accept-refine").addEventListener("click", () => {
-      state.expandedConflictIds.delete(seg.id);
-      resolveRefine(seg.id, "accept");
+    row.querySelector(".btn-accept-refine").addEventListener("click", (e) => {
+      e.stopPropagation();
+      resolveRefine(seg.id, "accept", e.currentTarget);
     });
-    row.querySelector(".btn-keep-raw").addEventListener("click", () => {
-      state.expandedConflictIds.delete(seg.id);
-      resolveRefine(seg.id, "dismiss");
+    row.querySelector(".btn-keep-raw").addEventListener("click", (e) => {
+      e.stopPropagation();
+      resolveRefine(seg.id, "dismiss", e.currentTarget);
+    });
+    row.querySelector(".btn-reproofread-refine")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      reproofreadSegment(seg.id, e.currentTarget);
     });
   }
 
@@ -494,6 +544,12 @@ function createSegmentNode(seg) {
       const curText = seg.edited_text || seg.text || "";
       if (act === "edit") {
         startInlineSegmentEdit(row, seg);
+      } else if (act === "reproofread") {
+        reproofreadSegment(seg.id, btn);
+      } else if (act === "merge-prev") {
+        mergeSegmentWithPrev(seg.id);
+      } else if (act === "split") {
+        startInlineSegmentSplit(row, seg);
       } else if (act === "revert") {
         resolveRefine(seg.id, "revert");
       } else {
@@ -512,17 +568,220 @@ function createSegmentNode(seg) {
   return row;
 }
 
-async function resolveRefine(segId, action) {
+async function resolveRefine(segId, action, btnEl = null) {
   if (!state.session) return;
+  const row = el.transcriptList.querySelector(`.segment-row[data-seg-id="${segId}"]`);
+  const actionBtns = row ? Array.from(row.querySelectorAll(".refine-conflict-actions button")) : [];
+  const oldLabel = btnEl ? btnEl.textContent : "";
+  actionBtns.forEach((b) => (b.disabled = true));
+  if (btnEl) {
+    btnEl.textContent = action === "accept" ? "采纳中…" : action === "dismiss" ? "处理中…" : oldLabel;
+  }
   try {
     const updated = await api(`/api/sessions/${state.session.id}/segments/${segId}/refine-action`, {
       method: "POST",
       body: { action },
     });
-    applySegmentUpdate(updated);
+    state.reproofreadingIds.delete(segId);
+    applySegmentUpdate(updated, true);
   } catch (err) {
+    actionBtns.forEach((b) => {
+      if (b.isConnected) b.disabled = false;
+    });
+    if (btnEl && btnEl.isConnected) btnEl.textContent = oldLabel;
     showAlert(`操作失败：${err.message}`);
   }
+}
+
+function syncRowBusyState(segId) {
+  const row = el.transcriptList.querySelector(`.segment-row[data-seg-id="${segId}"]`);
+  if (!row) return;
+  const seg = state.segments.find((s) => s.id === segId);
+  const isReproof = state.reproofreadingIds.has(segId);
+  const isBusy = isReproof || Boolean(state.proofreadStatus?.in_flight_ids?.includes(segId));
+
+  row.classList.toggle("seg-busy", isReproof);
+  const quickBtn = row.querySelector('.seg-quick-btn[data-quick="reproofread"]');
+  if (quickBtn) {
+    quickBtn.disabled = isReproof;
+    quickBtn.textContent = isReproof ? "🔄 改写中…" : "🔄 重改";
+  }
+  const conflictBtn = row.querySelector(".btn-reproofread-refine");
+  if (conflictBtn) {
+    conflictBtn.disabled = isReproof;
+    conflictBtn.textContent = isReproof ? "🔄 改写中…" : "🔄 再改一次";
+  }
+
+  // Update only the left ⏱ indicator in place without destroying row DOM or hover state
+  const tsCol = row.querySelector(".seg-ts-col");
+  if (!tsCol || !seg) return;
+  const hasFixedDot = seg.status === "refine_conflict" || seg.status === "refined";
+  const existingBusyDot = tsCol.querySelector(".seg-status-dot.dot-busy");
+  if (isBusy && !hasFixedDot) {
+    if (!existingBusyDot) {
+      const dot = document.createElement("span");
+      dot.className = "seg-status-dot dot-busy";
+      dot.title = "反重力实时校对与注音中…";
+      dot.textContent = "⏱";
+      tsCol.appendChild(dot);
+    }
+  } else if (existingBusyDot) {
+    existingBusyDot.remove();
+  }
+}
+
+async function reproofreadSegment(segId) {
+  if (!state.session) return;
+  if (state.reproofreadingIds.has(segId)) return;
+  state.reproofreadingIds.add(segId);
+  syncRowBusyState(segId);
+  try {
+    const res = await api(`/api/sessions/${state.session.id}/segments/${segId}/reproofread`, {
+      method: "POST",
+      body: { hint: "" },
+    });
+    state.reproofreadingIds.delete(segId);
+    if (res.segment) {
+      applySegmentUpdate(res.segment, true);
+    } else {
+      syncRowBusyState(segId);
+    }
+    if (!res.changed && !res.skipped_due_to_user_action) {
+      showAlert("反重力结合完整前后文复核后认为该句基本准确（已同步刷新注音）；如需精准修改可点「改错字」。");
+    }
+  } catch (err) {
+    state.reproofreadingIds.delete(segId);
+    syncRowBusyState(segId);
+    showAlert(`重新改写失败：${err.message}`);
+  }
+}
+
+async function mergeSegmentWithPrev(segId) {
+  if (!state.session) return;
+  try {
+    const res = await api(`/api/sessions/${state.session.id}/segments/${segId}/merge-prev`, {
+      method: "POST",
+    });
+    applySegmentMerged(res.kept, res.removed_id, true);
+  } catch (err) {
+    showAlert(`合并失败：${err.message}`);
+  }
+}
+
+function defaultSplitPos(txt) {
+  const n = txt.length;
+  const mid = Math.floor(n / 2);
+  let best = -1;
+  let bestDist = 9999;
+  for (let i = 2; i < n - 1; i++) {
+    if ("。！？!?，,、；; ".includes(txt[i - 1])) {
+      const d = Math.abs(i - mid);
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+  }
+  return best > 0 ? best : Math.max(1, mid);
+}
+
+function startInlineSegmentSplit(row, seg) {
+  const existing = row.querySelector(".inline-split-box");
+  if (existing) {
+    existing.remove();
+    return;
+  }
+  const textEl = row.querySelector(".seg-text");
+  const curText = (seg.edited_text || seg.text || "").trim();
+  if (curText.length < 2) return;
+
+  const box = document.createElement("div");
+  box.className = "inline-split-box";
+  box.innerHTML = `
+    <div class="inline-split-hint">✂️ 点击文本框内想断开的位置（或用方向键移动光标），实时预览上下两句：</div>
+    <input type="text" class="inline-split-input" value="${escapeHtml(curText)}" />
+    <div class="inline-split-preview">
+      <div><span class="split-tag">上句</span> <span class="split-left"></span></div>
+      <div><span class="split-tag">下句</span> <span class="split-right"></span></div>
+    </div>
+    <div class="inline-split-actions">
+      <button class="primary-btn small btn-confirm-split">断开成两句</button>
+      <button class="ghost-btn small btn-cancel-split">取消</button>
+    </div>
+  `;
+  textEl.after(box);
+
+  const input = box.querySelector(".inline-split-input");
+  const leftEl = box.querySelector(".split-left");
+  const rightEl = box.querySelector(".split-right");
+  const confirmBtn = box.querySelector(".btn-confirm-split");
+  let splitIdx = defaultSplitPos(curText);
+
+  const updatePreview = () => {
+    const val = input.value;
+    // Allow user to type '|' directly or simply place cursor at split point
+    const pipeIdx = val.indexOf("|");
+    if (pipeIdx > 0 && pipeIdx < val.length - 1) {
+      splitIdx = pipeIdx;
+      const cleanLeft = val.slice(0, pipeIdx).trim();
+      const cleanRight = val.slice(pipeIdx + 1).trim();
+      leftEl.textContent = cleanLeft;
+      rightEl.textContent = cleanRight;
+      confirmBtn.disabled = !(cleanLeft && cleanRight);
+      return;
+    }
+    const pos = input.selectionStart != null ? input.selectionStart : splitIdx;
+    splitIdx = pos;
+    const l = curText.slice(0, pos).trim();
+    const r = curText.slice(pos).trim();
+    leftEl.textContent = l || "（请把光标移到句子中间）";
+    rightEl.textContent = r || "（请把光标移到句子中间）";
+    confirmBtn.disabled = !(l && r);
+  };
+
+  input.focus();
+  input.setSelectionRange(splitIdx, splitIdx);
+  updatePreview();
+
+  input.addEventListener("click", updatePreview);
+  input.addEventListener("keyup", updatePreview);
+  input.addEventListener("input", updatePreview);
+  input.addEventListener("select", updatePreview);
+
+  const cleanup = () => box.remove();
+  box.querySelector(".btn-cancel-split").addEventListener("click", cleanup);
+
+  const submitSplit = async () => {
+    if (!state.session) return cleanup();
+    let idx = splitIdx;
+    const pipeIdx = input.value.indexOf("|");
+    if (pipeIdx > 0 && pipeIdx < input.value.length - 1) {
+      idx = pipeIdx;
+    }
+    if (idx <= 0 || idx >= curText.length) return;
+    confirmBtn.disabled = true;
+    try {
+      const res = await api(`/api/sessions/${state.session.id}/segments/${seg.id}/split`, {
+        method: "POST",
+        body: { split_index: idx },
+      });
+      cleanup();
+      applySegmentSplit(res.original_id, res.segments, true);
+    } catch (err) {
+      showAlert(`拆分失败：${err.message}`);
+      confirmBtn.disabled = false;
+    }
+  };
+
+  confirmBtn.addEventListener("click", submitSplit);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitSplit();
+    } else if (e.key === "Escape") {
+      cleanup();
+    }
+  });
 }
 
 function startInlineSegmentEdit(row, seg) {
@@ -572,6 +831,15 @@ function getFilteredSegments() {
   return state.segments.filter((s) => (s.edited_text || s.text || "").toLowerCase().includes(q));
 }
 
+function createEventNode(ev) {
+  const row = document.createElement("div");
+  row.className = `timeline-event-row kind-${escapeHtml(ev.kind || "info")}`;
+  row.dataset.eventId = String(ev.id || "");
+  row.dataset.atSec = String(ev.at_sec || 0);
+  row.innerHTML = `<span class="timeline-event-pill"><span class="mono">${formatTs(ev.at_sec || 0)}</span><span>${escapeHtml(ev.text || "")}</span></span>`;
+  return row;
+}
+
 function renderTranscriptFull(scrollToBottom = false) {
   const list = getFilteredSegments();
   el.transcriptCount.textContent = `${state.segments.length} 句`;
@@ -587,8 +855,30 @@ function renderTranscriptFull(scrollToBottom = false) {
   el.transcriptList.innerHTML = "";
 
   const frag = document.createDocumentFragment();
+  const visibleEvents = state.searchQuery.trim()
+    ? []
+    : (state.events || []).slice().sort((a, b) => (a.at_sec || 0) - (b.at_sec || 0));
+  const minVisibleSec =
+    state.renderStartIndex > 0 && list[state.renderStartIndex]
+      ? Number(list[state.renderStartIndex].start_sec || 0)
+      : -1;
+  let evIdx = 0;
+  while (evIdx < visibleEvents.length && Number(visibleEvents[evIdx].at_sec || 0) < minVisibleSec) {
+    evIdx += 1;
+  }
+
   for (let i = state.renderStartIndex; i < list.length; i++) {
-    frag.appendChild(createSegmentNode(list[i]));
+    const seg = list[i];
+    const segSec = Number(seg.start_sec || 0);
+    while (evIdx < visibleEvents.length && Number(visibleEvents[evIdx].at_sec || 0) <= segSec) {
+      frag.appendChild(createEventNode(visibleEvents[evIdx]));
+      evIdx += 1;
+    }
+    frag.appendChild(createSegmentNode(seg));
+  }
+  while (evIdx < visibleEvents.length) {
+    frag.appendChild(createEventNode(visibleEvents[evIdx]));
+    evIdx += 1;
   }
   el.transcriptList.appendChild(frag);
   renderDraftDom();
@@ -608,8 +898,8 @@ function appendSegmentLive(seg) {
   el.transcriptCount.textContent = `${state.segments.length} 句`;
   el.transcriptEmpty.classList.add("hidden");
 
-  // If user is selecting text or froze selection, queue DOM update to guarantee zero jump
-  if (state.selectionFrozen || state.isMouseSelecting) {
+  // If user is selecting text, pressing a row button, or froze selection, queue DOM update to guarantee zero jump
+  if (state.selectionFrozen || state.isMouseSelecting || state.isButtonPressing) {
     state.pendingSegments.push(seg);
     state.pendingNewCount += 1;
     updateBackLiveButton();
@@ -643,7 +933,7 @@ function appendSegmentLive(seg) {
 
 function updateDraftLive(draft) {
   state.draft = draft;
-  if (state.selectionFrozen || state.isMouseSelecting) {
+  if (state.selectionFrozen || state.isMouseSelecting || state.isButtonPressing) {
     state.pendingDraft = draft;
     return;
   }
@@ -667,6 +957,14 @@ function renderDraftDom() {
 }
 
 function flushFrozenQueue() {
+  if (state.pendingUpdatedIds.size > 0) {
+    const ids = Array.from(state.pendingUpdatedIds);
+    state.pendingUpdatedIds.clear();
+    for (const sid of ids) {
+      const seg = state.segments.find((s) => s.id === sid);
+      if (seg) applySegmentUpdate(seg, true);
+    }
+  }
   if (state.pendingSegments.length > 0) {
     const queued = state.pendingSegments.splice(0);
     for (const seg of queued) {
@@ -724,16 +1022,37 @@ el.transcriptScroll.addEventListener("scroll", () => {
   }
 });
 
-el.transcriptScroll.addEventListener("mousedown", () => {
+el.transcriptScroll.addEventListener("mousedown", (ev) => {
+  // Pause DOM shifts/auto-scroll while clicking a row button so the button never shifts away before mouseup/click!
+  if (ev.target && ev.target.closest && ev.target.closest("button, input, a, .refine-conflict-actions, .seg-quick-actions")) {
+    state.isButtonPressing = true;
+    return;
+  }
   state.isMouseSelecting = true;
   setSelectionFrozen(true);
 });
 
 document.addEventListener("mouseup", (ev) => {
+  if (state.isButtonPressing) {
+    state.isButtonPressing = false;
+    // Wait until after the synchronous click handler finishes, then flush any queued live updates
+    setTimeout(() => {
+      if (!state.isButtonPressing && !state.selectionFrozen && !state.isMouseSelecting) {
+        flushFrozenQueue();
+      }
+    }, 60);
+  }
   if (!state.isMouseSelecting) return;
   state.isMouseSelecting = false;
   // Wait a tick for browser selection range to settle
   setTimeout(() => handleSelectionEnd(ev), 10);
+});
+
+window.addEventListener("blur", () => {
+  if (state.isButtonPressing) {
+    state.isButtonPressing = false;
+    if (!state.selectionFrozen && !state.isMouseSelecting) flushFrozenQueue();
+  }
 });
 
 // Touch / Apple Pencil selection support for iPad Safari
@@ -1134,7 +1453,43 @@ el.btnCopyAnswer.addEventListener("click", async () => {
   setTimeout(() => (el.btnCopyAnswer.textContent = "复制讲解"), 1200);
 });
 
-// --- Audio Playback ---
+// --- Full-Session Continuous Audio Playback (HTTP Range Seek) ---
+
+const AUDIO_RATES = [1.0, 1.25, 1.5, 2.0, 0.8];
+
+function updateAudioTimeLabel() {
+  const cur = Number.isFinite(el.audioPlayer.currentTime) ? el.audioPlayer.currentTime : 0;
+  const dur = Number.isFinite(el.audioPlayer.duration) && el.audioPlayer.duration > 0 ? el.audioPlayer.duration : 0;
+  el.audioBarLabel.textContent = dur > 0 ? `${formatTs(cur)} / ${formatTs(dur)}` : formatTs(cur);
+}
+
+el.audioPlayer.addEventListener("loadedmetadata", () => {
+  el.audioPlayer.playbackRate = state.audioRate;
+  if (state.pendingAudioSeekSec !== null) {
+    const dur = Number.isFinite(el.audioPlayer.duration) ? el.audioPlayer.duration : state.pendingAudioSeekSec;
+    const target = Math.max(0, Math.min(state.pendingAudioSeekSec, Math.max(0, dur - 0.05)));
+    state.pendingAudioSeekSec = null;
+    try {
+      el.audioPlayer.currentTime = target;
+    } catch {}
+    el.audioPlayer.play().catch(() => {});
+  }
+  updateAudioTimeLabel();
+});
+
+el.audioPlayer.addEventListener("timeupdate", updateAudioTimeLabel);
+el.audioPlayer.addEventListener("error", () => {
+  if (!el.audioBar.classList.contains("hidden")) {
+    showAlert("本节课暂无可播放的本地录音（可能尚未开始录音或本地音频已清理释放）。");
+  }
+});
+
+el.btnAudioRate?.addEventListener("click", () => {
+  const idx = AUDIO_RATES.indexOf(state.audioRate);
+  state.audioRate = AUDIO_RATES[(idx + 1) % AUDIO_RATES.length];
+  el.audioPlayer.playbackRate = state.audioRate;
+  el.btnAudioRate.textContent = `${state.audioRate.toFixed(state.audioRate % 1 === 0 ? 1 : 2).replace(/0$/, "")}×`;
+});
 
 function playAudioAt(sec) {
   if (!state.session) return;
@@ -1142,24 +1497,44 @@ function playAudioAt(sec) {
     showAlert("课堂录音只保存在 Mac 上，请在 Mac 端回听。");
     return;
   }
-  if (state.recording && !state.playbackHeadphoneConfirmed) {
+  if (state.recording && state.captureSource !== "system" && !state.playbackHeadphoneConfirmed) {
     const ok = window.confirm(
-      "当前正在录课：若未佩戴耳机，扬声器外放会打扰课堂且被麦克风重录进字幕。\n\n请确认已佩戴耳机后再回听？"
+      "当前正在使用麦克风录课：若未佩戴耳机，扬声器外放会打扰课堂且被麦克风重录进字幕。\n\n请确认已佩戴耳机后再回听？"
     );
     if (!ok) return;
     state.playbackHeadphoneConfirmed = true;
   }
   const s = Math.max(0, Number(sec) || 0);
+  const targetSec = Math.max(0, s - 1.2); // 1.2s lead-in so first syllable is never clipped
   el.audioBar.classList.remove("hidden");
-  el.audioBarLabel.textContent = formatTs(s);
-  const qs = new URLSearchParams({
-    start_sec: String(s),
-    duration_sec: "20",
-    pre_roll_sec: "1.5",
-  });
+  el.audioBarLabel.textContent = formatTs(targetSec);
+
+  const sid = state.session.id;
+  const loadedDur = Number.isFinite(el.audioPlayer.duration) ? el.audioPlayer.duration : 0;
+  const canSeekInPlace =
+    state.audioLoadedSessionId === sid &&
+    el.audioPlayer.readyState >= 1 &&
+    loadedDur > 0 &&
+    (!state.recording || targetSec + 1.0 < loadedDur);
+
+  if (canSeekInPlace) {
+    state.pendingAudioSeekSec = null;
+    try {
+      el.audioPlayer.currentTime = Math.min(targetSec, Math.max(0, loadedDur - 0.05));
+    } catch {}
+    el.audioPlayer.playbackRate = state.audioRate;
+    el.audioPlayer.play().catch(() => {});
+    updateAudioTimeLabel();
+    return;
+  }
+
+  // Load full-session HTTP Range stream (re-fetches updated WAV length during live recording)
+  state.audioLoadedSessionId = sid;
+  state.pendingAudioSeekSec = targetSec;
+  const qs = new URLSearchParams({ v: String(Date.now()) });
   if (TOKEN) qs.set("token", TOKEN);
-  el.audioPlayer.src = `/api/sessions/${state.session.id}/audio/clip?${qs.toString()}`;
-  el.audioPlayer.play().catch(() => {});
+  el.audioPlayer.src = `/api/sessions/${sid}/audio/stream?${qs.toString()}`;
+  el.audioPlayer.load();
 }
 
 el.btnCloseAudio.addEventListener("click", () => {
@@ -1248,8 +1623,70 @@ el.btnDownloadSummary.addEventListener("click", () => {
 
 let lessonModalMode = "start"; // "start" | "rename"
 let lessonRenameTargetId = null;
+let lessonCaptureSource = "mic";
 let archiveTargetSession = null;
 let cachedSessionsList = [];
+
+function formatCaptureSourceBadge(src) {
+  if (src === "system") return { text: "🔊 系统内录", isSystem: true };
+  if (src === "system_and_mic") return { text: "🎙️+🔊 混录", isSystem: true };
+  return { text: "🎙️ 麦克风", isSystem: false };
+}
+
+function updateCaptureSourceBadge(src) {
+  const norm = src === "system" || src === "system_and_mic" ? src : "mic";
+  state.captureSource = norm;
+  if (!el.recSourceBadge) return;
+  const info = formatCaptureSourceBadge(norm);
+  el.recSourceBadge.textContent = info.text;
+  el.recSourceBadge.classList.toggle("is-system", info.isSystem);
+}
+
+function populateAudioAppSelect(selectEl, apps, selectedBundle) {
+  if (!selectEl) return;
+  selectEl.innerHTML = `<option value="">全部系统声音（推荐，自动排除 KotoNote 自身）</option>`;
+  let foundSelected = !selectedBundle;
+  for (const app of apps || []) {
+    const opt = document.createElement("option");
+    opt.value = app.bundleId;
+    opt.textContent = `${app.name}（${app.bundleId}）`;
+    if (selectedBundle && app.bundleId === selectedBundle) foundSelected = true;
+    selectEl.appendChild(opt);
+  }
+  if (selectedBundle && !foundSelected) {
+    const opt = document.createElement("option");
+    opt.value = selectedBundle;
+    opt.textContent = `${selectedBundle}（上次指定）`;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = selectedBundle || "";
+}
+
+function setLessonCaptureMode(src) {
+  const norm = src === "system" || src === "system_and_mic" ? src : "mic";
+  lessonCaptureSource = norm;
+  document.querySelectorAll("#lesson-capture-section .capture-mode-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.source === norm);
+  });
+  const wrap = document.getElementById("lesson-app-wrap");
+  if (wrap) wrap.classList.toggle("hidden", norm === "mic");
+}
+
+document.querySelectorAll("#lesson-capture-section .capture-mode-btn").forEach((b) => {
+  b.addEventListener("click", () => setLessonCaptureMode(b.dataset.source));
+});
+
+document.getElementById("btn-refresh-lesson-apps")?.addEventListener("click", async () => {
+  const sel = document.getElementById("lesson-capture-app");
+  const cur = sel ? sel.value : "";
+  try {
+    const data = await api("/api/audio/apps");
+    state.audioApps = data.apps || [];
+    populateAudioAppSelect(sel, state.audioApps, cur);
+  } catch (err) {
+    showAlert(`刷新应用列表失败：${err.message}`);
+  }
+});
 
 function updateLessonPreview() {
   const numRaw = document.getElementById("lesson-num-input").value.trim();
@@ -1282,15 +1719,24 @@ document.getElementById("lesson-topic-input")?.addEventListener("input", updateL
 async function openStartLessonModal() {
   lessonModalMode = "start";
   lessonRenameTargetId = null;
-  document.getElementById("lesson-modal-title").textContent = "开始新课程 · 命名（按回车立即开录）";
+  document.getElementById("lesson-modal-title").textContent = "开始新课程 · 命名与收音来源（按回车立即开录）";
   document.getElementById("btn-lesson-confirm").textContent = "立即开始上课";
+  document.getElementById("lesson-capture-section")?.classList.remove("hidden");
   try {
     const sug = await api("/api/session/next-suggestion");
     document.getElementById("lesson-num-input").value = sug.lesson_num ?? "";
     document.getElementById("lesson-topic-input").value = sug.topic || "";
+    state.audioApps = sug.audio_apps || [];
+    setLessonCaptureMode(sug.capture_source || state.settings?.asr?.capture_source || "mic");
+    populateAudioAppSelect(
+      document.getElementById("lesson-capture-app"),
+      state.audioApps,
+      sug.capture_app_bundle || state.settings?.asr?.capture_app_bundle || ""
+    );
   } catch {
     document.getElementById("lesson-num-input").value = "";
     document.getElementById("lesson-topic-input").value = "";
+    setLessonCaptureMode(state.settings?.asr?.capture_source || "mic");
   }
   updateLessonPreview();
   document.getElementById("lesson-modal").classList.remove("hidden");
@@ -1303,6 +1749,7 @@ function openRenameLessonModal(sessionObj) {
   lessonRenameTargetId = sessionObj.id;
   document.getElementById("lesson-modal-title").textContent = "重命名课程";
   document.getElementById("btn-lesson-confirm").textContent = "保存新名称";
+  document.getElementById("lesson-capture-section")?.classList.add("hidden");
   document.getElementById("lesson-num-input").value = sessionObj.lesson_num ?? "";
   document.getElementById("lesson-topic-input").value = sessionObj.topic || "";
   updateLessonPreview();
@@ -1318,13 +1765,17 @@ async function confirmLessonModal() {
   btn.disabled = true;
   try {
     if (lessonModalMode === "start") {
+      const capture_source = lessonCaptureSource || "mic";
+      const capture_app_bundle =
+        capture_source === "mic" ? "" : (document.getElementById("lesson-capture-app")?.value || "");
       document.getElementById("lesson-modal").classList.add("hidden");
       const res = await api("/api/session/start", {
         method: "POST",
-        body: { lesson_num, topic },
+        body: { lesson_num, topic, capture_source, capture_app_bundle },
       });
       await loadSession(res.session.id);
       state.recording = true;
+      updateCaptureSourceBadge(capture_source);
       state.playbackHeadphoneConfirmed = false;
       updateRecordingButtons();
     } else if (lessonRenameTargetId) {
@@ -1537,7 +1988,12 @@ function renderSessionsList(query = "") {
         <button class="ghost-btn small btn-ses-cloud" title="压缩归档至 Google Drive">☁️ 传云盘</button>
         ${
           Number(s.audio_size_mb || 0) > 0 && s.status !== "recording"
-            ? `<button class="ghost-btn small btn-ses-clean" title="释放本地大录音（保留文字笔记）">🧹 释放空间</button>`
+            ? `<button class="ghost-btn small btn-ses-clean mac-only" title="释放本地大录音（保留文字笔记）">🧹 释放空间</button>`
+            : ""
+        }
+        ${
+          s.status !== "recording"
+            ? `<button class="ghost-btn small btn-ses-delete mac-only" title="永久删除本机这节课（不影响 Google Drive 已归档副本）">🗑️</button>`
             : ""
         }
       </div>
@@ -1568,6 +2024,39 @@ function renderSessionsList(query = "") {
           openSessionsModal();
         } catch (err) {
           showAlert(`清理失败：${err.message}`);
+        }
+      });
+    }
+    const delBtn = row.querySelector(".btn-ses-delete");
+    if (delBtn) {
+      delBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const hasCloud = Boolean(s.cloud_archive_path);
+        const cloudNote = hasCloud
+          ? "\n\n（注：已上传到 Google Drive 的云盘归档副本不会被删除。）"
+          : "\n\n⚠️ 此操作将删除该课在本机的录音、逐字稿、疑难本、板书截图和课堂笔记，且无法撤销！";
+        if (!window.confirm(`确定要删除课程「${s.title}」吗？${cloudNote}`)) return;
+        delBtn.disabled = true;
+        try {
+          const res = await api(`/api/sessions/${s.id}`, { method: "DELETE" });
+          const remaining = cachedSessionsList.filter((x) => x.id !== s.id);
+          cachedSessionsList = remaining;
+          renderSessionsList(document.getElementById("sessions-search")?.value || "");
+          if (state.session && state.session.id === s.id) {
+            if (remaining.length > 0) {
+              await loadSession(remaining[0].id);
+            } else {
+              clearCurrentSessionView();
+            }
+          }
+          showAlert(
+            `已删除课程「${s.title}」${res.freed_mb > 0 ? `（释放 ${res.freed_mb} MB）` : ""}${
+              res.cloud_archive_preserved ? "，Google Drive 云盘归档已保留。" : "。"
+            }`
+          );
+        } catch (err) {
+          showAlert(`删除课程失败：${err.message}`);
+          delBtn.disabled = false;
         }
       });
     }
@@ -1605,17 +2094,18 @@ async function openSettingsModal() {
     state.settings = data.settings;
     state.keychainStatus = data.keychain || {};
     state.devices = data.devices || [];
-    populateSettingsForm(data.settings, data.keychain || {}, data.devices || [], data.cost);
+    state.audioApps = data.audio_apps || [];
+    populateSettingsForm(data.settings, data.keychain || {}, data.devices || [], data.cost, state.audioApps);
   } catch (err) {
     showAlert(`加载设置失败：${err.message}`);
   }
 }
 
 const AGY_MODEL_PRESETS = [
-  { value: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen（快·改写/划词推荐）" },
+  { value: "gemini-helium", label: "Gemini Helium（超快省额度·实时改写推荐）" },
+  { value: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen（快·划词推荐）" },
   { value: "gemini-4-carbon", label: "Gemini 4 Carbon（均衡）" },
-  { value: "gemini-4-neon", label: "Gemini 4 Neon（旗舰·课后总结推荐）" },
-  { value: "gemini-helium", label: "Gemini Helium" },
+  { value: "gemini-4-neon", label: "Gemini 4 Neon（旗舰·重改/总结推荐）" },
   { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5（语法讲解细腻）" },
   { value: "claude-opus-5-5", label: "Claude Opus 5.5（深度旗舰）" },
   { value: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)" },
@@ -1652,7 +2142,17 @@ function populateAgySelect(selectId, effortId, savedModel, savedEffort, fallback
   }
 }
 
-function populateSettingsForm(s, _kc, devices, cost) {
+function syncSettingsCaptureAppVisibility() {
+  const srcSel = document.getElementById("set-asr-capture-source");
+  const appField = document.getElementById("set-asr-app-field");
+  if (srcSel && appField) {
+    appField.classList.toggle("hidden", srcSel.value === "mic");
+  }
+}
+
+document.getElementById("set-asr-capture-source")?.addEventListener("change", syncSettingsCaptureAppVisibility);
+
+function populateSettingsForm(s, _kc, devices, cost, audioApps = []) {
   const devSel = document.getElementById("set-asr-device");
   devSel.innerHTML = `<option value="">系统默认麦克风</option>`;
   for (const d of devices) {
@@ -1661,6 +2161,15 @@ function populateSettingsForm(s, _kc, devices, cost) {
     opt.textContent = d.is_default ? `${d.name}（默认）` : d.name;
     devSel.appendChild(opt);
   }
+
+  const csSel = document.getElementById("set-asr-capture-source");
+  if (csSel) csSel.value = s.asr.capture_source || "mic";
+  populateAudioAppSelect(
+    document.getElementById("set-asr-capture-app"),
+    audioApps,
+    s.asr.capture_app_bundle || ""
+  );
+  syncSettingsCaptureAppVisibility();
 
   document.getElementById("set-asr-local-model").value = s.asr.local_model;
   devSel.value = s.asr.device_uid || "";
@@ -1674,6 +2183,7 @@ function populateSettingsForm(s, _kc, devices, cost) {
   document.getElementById("set-proofread-fallback-codex").checked = Boolean(s.asr.proofread_fallback_codex);
 
   populateAgySelect("set-proofread-model-select", "set-proofread-effort", s.asr.proofread_model, s.asr.proofread_effort, "gemini-4-hydrogen", "low");
+  populateAgySelect("set-reproofread-model-select", "set-reproofread-effort", s.asr.reproofread_model, s.asr.reproofread_effort, "gemini-4-neon", "medium");
   populateAgySelect("set-lookup-model-select", "set-lookup-effort", s.lookup_llm.model, s.lookup_llm.reasoning_effort, "gemini-4-hydrogen", "low");
 
   const followChk = document.getElementById("set-summary-follow");
@@ -1704,6 +2214,8 @@ function collectSettingsPatch() {
   return {
     asr: {
       provider: "local_qwen3",
+      capture_source: document.getElementById("set-asr-capture-source")?.value || "mic",
+      capture_app_bundle: document.getElementById("set-asr-capture-app")?.value || "",
       local_model: document.getElementById("set-asr-local-model").value,
       device_uid: document.getElementById("set-asr-device").value,
       language_hint: document.getElementById("set-asr-lang").value,
@@ -1715,6 +2227,8 @@ function collectSettingsPatch() {
       enable_realtime_proofread: document.getElementById("set-asr-proofread").checked,
       proofread_model: document.getElementById("set-proofread-model-select").value,
       proofread_effort: document.getElementById("set-proofread-effort").value,
+      reproofread_model: document.getElementById("set-reproofread-model-select").value,
+      reproofread_effort: document.getElementById("set-reproofread-effort").value,
       proofread_fallback_codex: codexFb,
     },
     lookup_llm: {
@@ -1781,6 +2295,7 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     state.settings = res.settings;
     renderCostInfo(res.cost);
     el.asrLabel.textContent = shortAsrName(res.settings.asr);
+    updateCaptureSourceBadge(res.settings.asr?.capture_source || "mic");
     updateStatusBarAiLabel(res.settings);
     applyFuriganaVisibility(res.settings.asr.enable_furigana !== false);
     el.settingsModal.classList.add("hidden");
@@ -1789,10 +2304,197 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
   }
 });
 
+function formatTokensShort(n) {
+  const v = Math.max(0, Number(n) || 0);
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+  return String(Math.round(v));
+}
+
+function formatResetTime(isoStr) {
+  if (!isoStr) return "";
+  try {
+    const dt = new Date(isoStr);
+    if (Number.isNaN(dt.getTime())) return isoStr;
+    const diffMs = dt.getTime() - Date.now();
+    if (diffMs <= 0) return "即将刷新";
+    const mins = Math.round(diffMs / 60000);
+    const days = Math.floor(mins / 1440);
+    const hrs = Math.floor((mins % 1440) / 60);
+    const remM = mins % 60;
+    if (days > 0) return `${days} 天 ${hrs} 小时后重置`;
+    if (hrs > 0) return `${hrs} 小时 ${remM} 分钟后重置`;
+    return `${remM} 分钟后重置`;
+  } catch {
+    return isoStr;
+  }
+}
+
+const USAGE_TASK_META = [
+  { key: "proofread", label: "✨ 实时改写（增量）" },
+  { key: "reproofread", label: "🔄 手动重改" },
+  { key: "lookup", label: "🔍 划词与追问" },
+  { key: "summary", label: "📝 课后总结" },
+];
+
+function renderAiUsageUI(usage) {
+  state.aiUsage = usage || null;
+  const totals = usage?.totals || {
+    calls: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    thinking_tokens: 0,
+    cache_read_tokens: 0,
+    total_tokens: 0,
+    cache_hit_rate: 0,
+  };
+  const byTask = usage?.by_task || {};
+
+  // Update bottom status bar pill immediately
+  if (el.statusTokenText) {
+    const totalShown = totals.total_tokens || 0;
+    const hitRate = totals.cache_hit_rate || 0;
+    el.statusTokenText.textContent =
+      totalShown > 0
+        ? `Token ${formatTokensShort(totalShown)}${hitRate > 0 ? ` · 缓存 ${hitRate}%` : ""}`
+        : "Token 0 · 查额度";
+  }
+  if (el.btnUsagePanel) {
+    const tipParts = USAGE_TASK_META.map((m) => {
+      const s = byTask[m.key] || {};
+      return `${m.label.replace(/^[^\s]+\s*/, "")}: ${formatTokensShort(s.total_tokens || 0)} (${s.calls || 0}次)`;
+    });
+    el.btnUsagePanel.title = `本课 AI 消耗｜${tipParts.join(" ｜ ")}（点击查看详情与反重力账号额度）`;
+  }
+
+  // Update modal table if elements exist
+  const kCalls = document.getElementById("usage-kpi-calls");
+  if (kCalls) kCalls.textContent = String(totals.calls || 0);
+  const kIn = document.getElementById("usage-kpi-input");
+  if (kIn) kIn.textContent = formatTokensShort(totals.input_tokens || 0);
+  const kCache = document.getElementById("usage-kpi-cache");
+  if (kCache) kCache.textContent = formatTokensShort(totals.cache_read_tokens || 0);
+  const kOut = document.getElementById("usage-kpi-output");
+  if (kOut) {
+    kOut.textContent = `${formatTokensShort(totals.output_tokens || 0)} / ${formatTokensShort(totals.thinking_tokens || 0)}`;
+  }
+  const cPill = document.getElementById("usage-cache-pill");
+  if (cPill) cPill.textContent = `缓存命中率 ${totals.cache_hit_rate || 0}%`;
+
+  const tbody = document.getElementById("usage-task-tbody");
+  if (tbody) {
+    tbody.innerHTML = USAGE_TASK_META.map((m) => {
+      const s = byTask[m.key] || {};
+      const outTxt = `${formatTokensShort(s.output_tokens || 0)}${s.thinking_tokens ? `（思 ${formatTokensShort(s.thinking_tokens)}）` : ""}`;
+      return `
+        <tr>
+          <td><strong>${escapeHtml(m.label)}</strong></td>
+          <td class="mono">${s.calls || 0}</td>
+          <td class="mono">${formatTokensShort(s.input_tokens || 0)}</td>
+          <td class="mono">${formatTokensShort(s.cache_read_tokens || 0)}</td>
+          <td class="mono">${outTxt}</td>
+          <td class="mono">${Number(s.duration_sec || 0).toFixed(1)}s</td>
+          <td class="mono muted-hint">${escapeHtml(s.last_model || "--")}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+}
+
+function renderQuotaModalData(data) {
+  state.lastQuotaData = data;
+  if (data.ai_usage) renderAiUsageUI(data.ai_usage);
+  const statusEl = document.getElementById("usage-quota-status");
+  const groupsEl = document.getElementById("usage-quota-groups");
+  if (!statusEl || !groupsEl) return;
+
+  const q = data.quota || {};
+  const deltas = data.lesson_quota_deltas || {};
+  if (!q.ok) {
+    statusEl.textContent = `暂无法读取反重力账号额度：${q.error || "请确认本机 agy 已登录"}`;
+    groupsEl.innerHTML = "";
+    return;
+  }
+  const tsStr = q.fetched_at ? new Date(q.fetched_at * 1000).toLocaleTimeString() : "";
+  statusEl.textContent = `最近刷新：${tsStr}（每组模型共享 5 小时与每周额度，Token 越精简、缓存命中越高越省额度）`;
+  groupsEl.innerHTML = (q.groups || [])
+    .map((g) => {
+      const titleZh =
+        g.name === "Gemini Models"
+          ? "Gemini 系列（Hydrogen / Neon / Carbon）"
+          : g.name === "Claude and GPT models"
+          ? "Claude & GPT 系列"
+          : g.name;
+      const bucketsHtml = (g.buckets || [])
+        .map((b) => {
+          const pct = Math.max(0, Math.min(100, Number(b.remaining_pct || 0)));
+          const winZh = b.window === "5h" ? "5 小时剩余额度" : b.window === "weekly" ? "每周剩余额度" : b.name;
+          const barCls = pct <= 15 ? "is-critical" : pct <= 35 ? "is-low" : "";
+          const resetZh = formatResetTime(b.reset_time);
+          const d = deltas[b.id];
+          const deltaTag = d != null && d > 0 ? `<span class="quota-delta-tag">本课 -${d.toFixed(1)}%</span>` : "";
+          return `
+            <div class="quota-bucket">
+              <div class="quota-bucket-head">
+                <span>${escapeHtml(winZh)}${deltaTag}</span>
+                <strong class="mono">${pct.toFixed(1)}%</strong>
+              </div>
+              <div class="quota-bar-track">
+                <div class="quota-bar-fill ${barCls}" style="width:${pct}%"></div>
+              </div>
+              <div class="quota-reset-hint">${escapeHtml(resetZh || "当前满额")}</div>
+            </div>
+          `;
+        })
+        .join("");
+      return `
+        <div class="quota-group-card">
+          <div class="quota-group-title">${escapeHtml(titleZh)}</div>
+          ${bucketsHtml}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function openUsageModal(forceRefresh = false) {
+  document.getElementById("usage-modal")?.classList.remove("hidden");
+  renderAiUsageUI(state.aiUsage);
+  const statusEl = document.getElementById("usage-quota-status");
+  if (statusEl) statusEl.textContent = forceRefresh ? "正在从反重力 CLI 刷新最新额度…" : "正在读取反重力账号额度…";
+  try {
+    const qs = new URLSearchParams();
+    if (state.session?.id) qs.set("session_id", state.session.id);
+    if (forceRefresh) qs.set("refresh", "1");
+    const data = await api(`/api/usage/quota?${qs.toString()}`);
+    renderQuotaModalData(data);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `读取额度失败：${err.message}`;
+  }
+}
+
+el.btnUsagePanel?.addEventListener("click", () => openUsageModal(false));
+document.getElementById("btn-refresh-quota")?.addEventListener("click", () => openUsageModal(true));
+
+function shortAgyModel(m) {
+  return String(m || "")
+    .replace(/^gemini-4-/, "")
+    .replace(/^gemini-pro-/, "")
+    .replace(/^gemini-/, "");
+}
+
 function updateStatusBarAiLabel(s) {
   if (!el.statusAiLabel || !s) return;
-  const lm = s.lookup_llm?.model || "gemini-4-hydrogen";
-  el.statusAiLabel.textContent = `AI · 反重力 CLI（${lm}）`;
+  const prM = shortAgyModel(s.asr?.proofread_model || "gemini-helium");
+  const prE = s.asr?.proofread_effort || "low";
+  const lkM = shortAgyModel(s.lookup_llm?.model || "gemini-4-hydrogen");
+  const lkE = s.lookup_llm?.reasoning_effort || "low";
+  const reM = shortAgyModel(s.asr?.reproofread_model || "gemini-4-neon");
+  const sumM = s.summary_follow_lookup ? lkM : shortAgyModel(s.summary_llm?.model || "gemini-4-neon");
+  el.statusAiLabel.textContent = s.asr?.enable_realtime_proofread === false
+    ? `划词 ${lkM}`
+    : `改写 ${prM}(${prE}) · 划词 ${lkM}`;
+  el.statusAiLabel.title = `实时改写：${prM}(${prE}) ｜ 手动重改：${reM} ｜ 划词追问：${lkM}(${lkE}) ｜ 课后总结：${sumM}`;
 }
 
 function applyFuriganaVisibility(show) {
@@ -1831,7 +2533,7 @@ function renderProofreadBar(status) {
     } else if (status.in_flight > 0) {
       progEl.textContent = `· ${status.in_flight} 句处理中${status.queued > 0 ? `（排队 ${status.queued}）` : ""}`;
     } else if (status.queued > 0) {
-      progEl.textContent = `· 攒批等待中（${status.queued}/3 句）`;
+      progEl.textContent = `· 攒批等待中（${status.queued}/2 句）`;
     } else {
       progEl.textContent = "· 就绪";
     }
@@ -2016,11 +2718,13 @@ async function resyncSession() {
     }
     state.session = data.session;
     state.recording = Boolean(data.is_active_recording);
+    state.events = data.events || [];
     state.lookups = data.lookups || [];
     state.summaries = data.summaries || [];
     state.activeSummary = state.summaries[0] || state.activeSummary;
     renderHandoutUI(data.handout || { text: "", terms: [] });
     if (data.proofread) renderProofreadBar(data.proofread);
+    if (data.ai_usage) renderAiUsageUI(data.ai_usage);
     updateRecordingButtons();
     renderLookupsList();
     renderActiveLookup();
@@ -2048,6 +2752,9 @@ function handleEvent(msg) {
       if (state.session && msg.session_id === state.session.id && state.recording !== Boolean(msg.recording)) {
         state.recording = Boolean(msg.recording);
         updateRecordingButtons();
+      }
+      if (msg.capture_source) {
+        updateCaptureSourceBadge(msg.capture_source);
       }
       el.recTimer.textContent = formatTs(msg.duration_sec || 0);
       const pct = Math.min(100, Math.max(4, Math.round((msg.rms || 0) * 600)));
@@ -2114,9 +2821,35 @@ function handleEvent(msg) {
       }
       break;
 
+    case "session_deleted":
+      if (msg.session_id) {
+        cachedSessionsList = cachedSessionsList.filter((x) => x.id !== msg.session_id);
+        if (!el.sessionsModal.classList.contains("hidden")) {
+          renderSessionsList(document.getElementById("sessions-search")?.value || "");
+        }
+        if (state.session && state.session.id === msg.session_id) {
+          clearCurrentSessionView();
+        }
+      }
+      break;
+
     case "segment":
       if (state.session && msg.session_id === state.session.id) {
         appendSegmentLive(msg.segment);
+      }
+      break;
+
+    case "session_event":
+      if (state.session && msg.session_id === state.session.id && msg.event) {
+        if (!state.events.some((e) => e.id === msg.event.id)) {
+          state.events.push(msg.event);
+          if (!state.searchQuery.trim() && !state.selectionFrozen && !state.isMouseSelecting && !state.isButtonPressing) {
+            el.transcriptList.appendChild(createEventNode(msg.event));
+            if (state.autoFollow) {
+              el.transcriptScroll.scrollTop = el.transcriptScroll.scrollHeight;
+            }
+          }
+        }
       }
       break;
 
@@ -2125,14 +2858,10 @@ function handleEvent(msg) {
         const prevBusy = new Set(state.proofreadStatus?.in_flight_ids || []);
         const nextBusy = new Set(msg.in_flight_ids || []);
         renderProofreadBar(msg);
-        // Refresh affected rows so ⏱ busy dot appears/clears cleanly without full re-render
-        if (!state.selectionFrozen && !state.isMouseSelecting) {
-          for (const sid of new Set([...prevBusy, ...nextBusy])) {
-            if (prevBusy.has(sid) !== nextBusy.has(sid)) {
-              const seg = state.segments.find((s) => s.id === sid);
-              const row = el.transcriptList.querySelector(`.segment-row[data-seg-id="${sid}"]`);
-              if (seg && row) row.replaceWith(createSegmentNode(seg));
-            }
+        // Patch busy indicator in place so active clicks/buttons/inline editors are never wiped out
+        for (const sid of new Set([...prevBusy, ...nextBusy])) {
+          if (prevBusy.has(sid) !== nextBusy.has(sid)) {
+            syncRowBusyState(sid);
           }
         }
       }
@@ -2141,6 +2870,20 @@ function handleEvent(msg) {
     case "segment_updated":
       if (state.session && msg.session_id === state.session.id && msg.segment) {
         applySegmentUpdate(msg.segment);
+        if (state.activeLookupId) renderActiveLookup();
+      }
+      break;
+
+    case "segment_merged":
+      if (state.session && msg.session_id === state.session.id && msg.kept) {
+        applySegmentMerged(msg.kept, msg.removed_id, false);
+        if (state.activeLookupId) renderActiveLookup();
+      }
+      break;
+
+    case "segment_split":
+      if (state.session && msg.session_id === state.session.id && Array.isArray(msg.segments)) {
+        applySegmentSplit(msg.original_id, msg.segments, false);
         if (state.activeLookupId) renderActiveLookup();
       }
       break;
@@ -2181,22 +2924,99 @@ function handleEvent(msg) {
       }
       break;
 
+    case "ai_usage":
+      if (!msg.session_id || (state.session && msg.session_id === state.session.id)) {
+        renderAiUsageUI(msg.usage);
+      }
+      break;
+
     case "alert":
       if (msg.message) showAlert(msg.message);
       break;
   }
 }
 
-function applySegmentUpdate(seg) {
+function applySegmentUpdate(seg, force = false) {
   const idx = state.segments.findIndex((s) => s.id === seg.id);
   if (idx >= 0) {
     state.segments[idx] = { ...state.segments[idx], ...seg };
   }
-  if (state.selectionFrozen || state.isMouseSelecting) return;
+  if (!force && (state.selectionFrozen || state.isMouseSelecting || state.isButtonPressing)) {
+    state.pendingUpdatedIds.add(seg.id);
+    return;
+  }
+  state.pendingUpdatedIds.delete(seg.id);
   const row = el.transcriptList.querySelector(`.segment-row[data-seg-id="${seg.id}"]`);
   if (row) {
+    const sc = el.transcriptScroll;
+    const scrollTopBefore = sc.scrollTop;
+    const rowRect = row.getBoundingClientRect();
+    const scRect = sc.getBoundingClientRect();
+    const isAboveView = !state.autoFollow && rowRect.bottom <= scRect.top + 8;
+    const oldH = row.offsetHeight;
+
     const fresh = createSegmentNode(state.segments[idx] || seg);
     row.replaceWith(fresh);
+
+    // Keep the currently viewed rows anchored when a sentence above expands/collapses
+    if (isAboveView) {
+      const delta = fresh.offsetHeight - oldH;
+      if (delta !== 0) sc.scrollTop = Math.max(0, scrollTopBefore + delta);
+    }
+  }
+}
+
+function applySegmentMerged(keptSeg, removedId, force = false) {
+  const remIdx = state.segments.findIndex((s) => s.id === removedId);
+  if (remIdx >= 0) {
+    state.segments.splice(remIdx, 1);
+  }
+  const keptIdx = state.segments.findIndex((s) => s.id === keptSeg.id);
+  if (keptIdx >= 0) {
+    state.segments[keptIdx] = { ...state.segments[keptIdx], ...keptSeg };
+  }
+  el.transcriptCount.textContent = `${state.segments.length} 句`;
+  if (!force && (state.selectionFrozen || state.isMouseSelecting)) return;
+  const remRow = el.transcriptList.querySelector(`.segment-row[data-seg-id="${removedId}"]`);
+  if (remRow) remRow.remove();
+  const keptRow = el.transcriptList.querySelector(`.segment-row[data-seg-id="${keptSeg.id}"]`);
+  if (keptRow) {
+    const fresh = createSegmentNode(state.segments[keptIdx] || keptSeg);
+    keptRow.replaceWith(fresh);
+  }
+}
+
+function applySegmentSplit(originalId, newSegments, force = false) {
+  if (!Array.isArray(newSegments) || newSegments.length < 2) return;
+  const idx = state.segments.findIndex((s) => s.id === originalId);
+  if (idx >= 0) {
+    // Avoid duplicating if already split
+    const nextAlreadyExists = state.segments.some((s) => s.id === newSegments[1].id);
+    if (nextAlreadyExists) {
+      state.segments[idx] = { ...state.segments[idx], ...newSegments[0] };
+    } else {
+      state.segments.splice(idx, 1, ...newSegments);
+    }
+  }
+  el.transcriptCount.textContent = `${state.segments.length} 句`;
+  if (!force && (state.selectionFrozen || state.isMouseSelecting)) return;
+  const origRow = el.transcriptList.querySelector(`.segment-row[data-seg-id="${originalId}"]`);
+  if (origRow) {
+    const firstNode = createSegmentNode(newSegments[0]);
+    origRow.replaceWith(firstNode);
+    let anchor = firstNode;
+    for (let i = 1; i < newSegments.length; i++) {
+      const existing = el.transcriptList.querySelector(`.segment-row[data-seg-id="${newSegments[i].id}"]`);
+      if (existing) {
+        const repl = createSegmentNode(newSegments[i]);
+        existing.replaceWith(repl);
+        anchor = repl;
+      } else {
+        const node = createSegmentNode(newSegments[i]);
+        anchor.after(node);
+        anchor = node;
+      }
+    }
   }
 }
 
@@ -2471,11 +3291,48 @@ document.getElementById("btn-copy-ipad-url")?.addEventListener("click", async ()
 
 // --- Bootstrap ---
 
+function clearCurrentSessionView() {
+  state.session = null;
+  state.recording = false;
+  state.segments = [];
+  state.events = [];
+  state.audioLoadedSessionId = null;
+  state.pendingAudioSeekSec = null;
+  el.audioPlayer.pause();
+  el.audioPlayer.removeAttribute("src");
+  el.audioBar.classList.add("hidden");
+  state.draft = null;
+  state.lookups = [];
+  state.summaries = [];
+  state.activeSummary = null;
+  state.activeLookupId = null;
+  state.pendingSegments = [];
+  state.pendingUpdatedIds.clear();
+  state.pendingNewCount = 0;
+  state.reproofreadingIds.clear();
+  el.sessionTitle.textContent = "准备就绪 ✏️";
+  renderHandoutUI({ text: "", terms: [] });
+  renderAiUsageUI(null);
+  updateRecordingButtons();
+  renderTranscriptFull(false);
+  renderLookupsList();
+  renderActiveLookup();
+  renderSummary();
+}
+
 async function loadSession(sessionId) {
   const data = await api(`/api/sessions/${sessionId}`);
+  if (state.audioLoadedSessionId && state.audioLoadedSessionId !== sessionId) {
+    el.audioPlayer.pause();
+    el.audioPlayer.removeAttribute("src");
+    el.audioBar.classList.add("hidden");
+    state.audioLoadedSessionId = null;
+    state.pendingAudioSeekSec = null;
+  }
   state.session = data.session;
   state.recording = Boolean(data.is_active_recording);
   state.segments = data.segments || [];
+  state.events = data.events || [];
   state.draft = data.draft || null;
   state.lookups = data.lookups || [];
   state.summaries = data.summaries || [];
@@ -2483,11 +3340,14 @@ async function loadSession(sessionId) {
   state.activeLookupId = state.lookups[0]?.id || null;
   state.autoFollow = true;
   state.pendingSegments = [];
+  state.pendingUpdatedIds.clear();
   state.pendingNewCount = 0;
+  state.reproofreadingIds.clear();
 
   el.sessionTitle.textContent = `${state.session.title} ✏️`;
   renderHandoutUI(data.handout || { text: "", terms: [] });
   if (data.proofread) renderProofreadBar(data.proofread);
+  renderAiUsageUI(data.ai_usage || null);
   updateRecordingButtons();
   renderTranscriptFull(true);
   renderLookupsList();
@@ -2501,6 +3361,7 @@ async function init() {
     const boot = await api("/api/bootstrap");
     state.settings = boot.settings;
     el.asrLabel.textContent = shortAsrName(boot.settings.asr);
+    updateCaptureSourceBadge(boot.settings.asr?.capture_source || "mic");
     updateStatusBarAiLabel(boot.settings);
     applyFuriganaVisibility(boot.settings.asr?.enable_furigana !== false);
     if (boot.active_session_id) {

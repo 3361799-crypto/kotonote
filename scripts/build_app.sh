@@ -16,6 +16,7 @@ mkdir -p "$BUILD_DIR"
 echo "[1/6] Compiling native Swift audio recorder (kotonote-recorder)..."
 swiftc -O "$ROOT/native/Recorder/main.swift" \
   -framework AVFoundation \
+  -framework AppKit \
   -framework CoreAudio \
   -framework AudioToolbox \
   -o "$BUILD_DIR/kotonote-recorder"

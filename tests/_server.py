@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -102,6 +103,7 @@ class ServerCase(unittest.IsolatedAsyncioTestCase):
             pid = running_recorder_pid(d)
             if pid:
                 os.kill(pid, signal.SIGKILL)
+        shutil.rmtree(self.folder, ignore_errors=True)
 
     async def backend(self, **k):
         b = Backend(self.folder / "data", **k)

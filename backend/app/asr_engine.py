@@ -16,6 +16,7 @@ import numpy as np
 
 from .audio_store import compute_rms
 from .config import ASRSettings, KeychainStore
+from .segmenter import AdaptiveSegmenter, SegmenterTuning
 
 # HuggingFace mirror fallback for mainland China if user hasn't set HF_ENDPOINT
 if not os.environ.get("HF_ENDPOINT"):
@@ -25,6 +26,10 @@ SENTENCE_END_CHARS = ("。", "！", "？", "!", "?")
 OPEN_QUOTES = ("「", "『", "“", "（", "(")
 CLOSE_QUOTES = ("」", "』", "”", "）", ")")
 FILLER_ONLY_RE = re.compile(r"^[\s嗯啊哦呃额哈嘛呢呀吧呐、，。,.!?！？…~～]+$")
+# Clauses ending with these Chinese/Japanese continuation cues are mid-thought and should NOT trigger early 0.7s commit
+INCOMPLETE_CLAUSE_END_RE = re.compile(
+    r"(的时候呢|的时候|时候呢|的话呢|的话|当中|里面|里边|来说|就是|比如|例如|但是|可是|不过|而且|并且|因为|所以|如果|虽然|或者|以及|还有|叫做|是指|关于|对于|然后呢|那么呢|呢|啊|的|地|得|把|被|给|让|向|和|与|在|从|叫|像|设|で|て|が|を|に|は|と|も|から|けど|けれど|のに|ので)[。]?$"
+)
 JP_KANA_TOKEN_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fffー]{1,16}")
 HAS_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
 BRACKETED_TERM_RE = re.compile(r"[「『（(]([^」』）)\n]{1,18})[」』）)]")
@@ -94,16 +99,69 @@ def clean_gemini_transcript(raw: str) -> str:
     return " ".join(kept).strip()
 
 
+PROMPT_LEAK_PUNCT_RE = re.compile(r"[\s,，、。\.!?！？;；:：'\"「」『』（）()]+")
+DEFAULT_ZH_JA_SCRIPT_HINT = "中文和日语混讲的日语课。日语词汇请用平假名、片假名和日语汉字转写，不要用罗马音。"
+
+
 def is_prompt_leak(text: str, context: str) -> bool:
-    """Filter out rare Qwen3-ASR silence hallucinations that echo the context prompt."""
-    t = text.strip()
+    """Filter out Qwen3-ASR silence/tail hallucinations that echo the hotword context prompt."""
+    t = (text or "").strip()
     if not t:
         return True
-    if "这是一节用中文讲解日语的课堂" in t or "常见词：" in t or "日语课热词：" in t:
+    if any(
+        marker in t
+        for marker in (
+            "这是一节用中文讲解日语的课堂",
+            "常见词：",
+            "日语课热词：",
+            "中文和日语混讲的日语课",
+            "不要用罗马音",
+            "平假名、片假名和日语汉字转写",
+        )
+    ):
         return True
-    if context and len(t) >= 12 and t in context:
+    if not context:
+        return False
+
+    # 1. Punctuation-stripped substring check (catches exact/partial echo even with trailing '。' or Chinese commas)
+    t_norm = PROMPT_LEAK_PUNCT_RE.sub("", t)
+    ctx_norm = PROMPT_LEAK_PUNCT_RE.sub("", context)
+    if len(t_norm) >= 6 and t_norm in ctx_norm:
         return True
+
+    # 2. Comma/space-separated hotword list echo check (catches reordered or partial hotword dumps)
+    ctx_tokens = {tok.strip() for tok in re.split(r"[,，、\s]+", context) if tok.strip()}
+    if ctx_tokens:
+        raw_tokens = [
+            re.sub(r"[。\.!?！？;；:：]+$", "", tok.strip())
+            for tok in re.split(r"[,，、\s]+", t)
+            if tok.strip()
+        ]
+        raw_tokens = [tok for tok in raw_tokens if tok]
+        if len(raw_tokens) >= 3:
+            hit = sum(1 for tok in raw_tokens if tok in ctx_tokens)
+            if hit >= 3 and (hit / len(raw_tokens)) >= 0.6:
+                return True
     return False
+
+
+def strip_repeated_tail(text: str) -> str:
+    """Truncate hallucinated decoding repetition loops at the tail (e.g. 'ああああああ' or 'ですねですね...')."""
+    s = (text or "").strip()
+    n = len(s)
+    if n < 8:
+        return s
+    for period in range(1, min(18, n // 4) + 1):
+        need_reps = 10 if period == 1 else (6 if period <= 4 else 5)
+        span = period * need_reps
+        if n < span:
+            continue
+        tail = s[n - span :]
+        unit = tail[:period]
+        if unit * need_reps == tail:
+            # Drop all repeated copies beyond the first occurrence
+            return s[: n - period * (need_reps - 1)].strip()
+    return s
 
 
 def split_natural_sentences(
@@ -208,6 +266,8 @@ class ASRStepOutput:
     held_tail: Optional[tuple[int, int, str]] = None
     # Audio whose text could not be recovered; the caller must record it as a gap
     lost_ranges: list[tuple[int, int]] = field(default_factory=list)
+    # Audio ranges judged silent by AdaptiveSegmenter (recorded into coverage table)
+    silent_ranges: list[tuple[int, int]] = field(default_factory=list)
 
 
 class ASRStepError(RuntimeError):
@@ -239,23 +299,23 @@ def pcm_float32_to_wav_bytes(audio_f32: np.ndarray, sample_rate: int = 16000) ->
 
 
 class LocalQwen3ASREngine:
-    """Single-threaded MLX owner for Qwen3-ASR streaming & offline backfill."""
+    """Single-threaded MLX owner for Qwen3-ASR with adaptive 10ms VAD & clean-final decoding."""
 
     def __init__(self) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-asr")
         self._session: Any = None
         self._loaded_model_id: str = ""
-        self._stream_state: Any = None
-        self._window_start_sample: int = 0
-        self._window_end_sample: int = 0
-        self._speech_active: bool = False
-        self._silence_samples: int = 0
-        self._last_lang_reset_sample: int = 0
-        self._last_committed_len: int = 0
         self._sample_rate: int = 16000
+        self._segmenter: Optional[AdaptiveSegmenter] = None
+        self._audio_buf: np.ndarray = np.zeros(0, dtype=np.float32)
+        self._buf_start_sample: int = 0
+        self._buf_end_sample: int = 0
+        self._last_preview_ts: float = 0.0
+        self._last_preview_text: str = ""
+        self._last_preview_open_start: int = -1
         self._session_hotwords: list[str] = []
         self._commits_since_cache_clear: int = 0
-        # Carry incomplete tail fragment across forced window boundaries to avoid splitting words like 正|因为
+        # Carry incomplete tail fragment across forced 20s cuts to avoid splitting words like 正|因为
         self._pending_tail: Optional[tuple[int, int, str]] = None
         # Results of a window that had to be finished early because the model was switched
         self._carried_texts: list[tuple[int, int, str]] = []
@@ -285,7 +345,12 @@ class LocalQwen3ASREngine:
             if t and t not in seen:
                 seen.add(t)
                 merged.append(t)
-        return ",".join(merged)[:220]
+        hint = (cfg.language_hint or "auto").strip().lower()
+        base = DEFAULT_ZH_JA_SCRIPT_HINT if hint in ("auto", "ja") else ""
+        if merged:
+            kw = ",".join(merged)[:200]
+            return f"{base}关键词：{kw}" if base else kw
+        return base
 
     def _emit_clean_sentences(
         self,
@@ -357,11 +422,24 @@ class LocalQwen3ASREngine:
             from mlx_qwen3_asr import Session
             from .config import SettingsStore
 
-            # Cap MLX Metal buffer cache at 1.5 GB so 4-hour sessions never bloat RAM
+            # Cap MLX Metal buffer cache at 1 GB so 4-hour sessions never bloat RAM
             if hasattr(mx, "set_cache_limit"):
-                mx.set_cache_limit(1536 * 1024 * 1024)
+                mx.set_cache_limit(1024 * 1024 * 1024)
             elif hasattr(mx, "metal") and hasattr(mx.metal, "set_cache_limit"):
-                mx.metal.set_cache_limit(1536 * 1024 * 1024)
+                mx.metal.set_cache_limit(1024 * 1024 * 1024)
+
+            # Keep model weights wired resident in Metal GPU memory through long quiet stretches
+            try:
+                dev_info = mx.device_info() if hasattr(mx, "device_info") else (
+                    mx.metal.device_info() if hasattr(mx, "metal") and hasattr(mx.metal, "device_info") else {}
+                )
+                cap = int(dev_info.get("max_recommended_working_set_size") or 0)
+                if cap > 0 and hasattr(mx, "set_wired_limit"):
+                    want = min(int(cap * 0.6), 4_500_000_000)
+                    if want > 512 * 1024 * 1024:
+                        mx.set_wired_limit(want)
+            except Exception:
+                pass
 
             # Avoid network HEAD checks when model is already completely cached locally
             if SettingsStore._is_hf_model_complete(model_id):
@@ -369,10 +447,10 @@ class LocalQwen3ASREngine:
 
             self._session = Session(model=model_id, dtype=mx.float16)
             self._loaded_model_id = model_id
-            self._stream_state = None
-            # Pre-compile Metal kernels with a 0.5s silent clip so the very first live sentence is ~0.1s
+            # Pre-compile Metal kernels with a 1.0s gentle sine wave so the teacher's first sentence is instant
             try:
-                self._session.transcribe((np.zeros(8000, dtype=np.float32), self._sample_rate))
+                warm = (0.02 * np.sin(np.arange(self._sample_rate, dtype=np.float32) * 0.05)).astype(np.float32)
+                self._session.transcribe((warm, self._sample_rate))
             except Exception:
                 pass
             if hasattr(mx, "clear_cache"):
@@ -394,17 +472,26 @@ class LocalQwen3ASREngine:
                 os.environ["HF_HUB_OFFLINE"] = prev_offline
 
     def _window_is_open(self) -> bool:
-        return self._stream_state is not None and self._speech_active
+        return self._segmenter is not None and self._segmenter.open_range is not None
+
+    def _open_start(self, fallback: int) -> int:
+        if self._segmenter is not None and self._segmenter.open_range is not None:
+            return self._segmenter.open_range[0]
+        return fallback
 
     def _finish_window_before_switch(self) -> None:
         """The new model cannot continue the old window, so finish it with the old model first."""
         if not self._window_is_open() and self._pending_tail is None:
             return
+        end_s = self._buf_end_sample
         try:
             self._carried_texts.extend(self._flush_window(ASRSettings()))
         except ASRStepError as e:
             self._carried_texts.extend(e.salvaged)
-            self._carried_losses.extend([*e.lost_ranges, (e.open_start_sample, self._window_end_sample)])
+            losses = list(e.lost_ranges)
+            if end_s > e.open_start_sample:
+                losses.append((e.open_start_sample, end_s))
+            self._carried_losses.extend(losses)
 
     def _drain_carried(self, out: ASRStepOutput) -> ASRStepOutput:
         out.committed_texts = self._carried_texts + out.committed_texts
@@ -424,26 +511,82 @@ class LocalQwen3ASREngine:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, self._load_sync, model_id)
 
-    def _reset_stream_sync(self, cfg: ASRSettings, start_sample: int) -> None:
-        if self._session is None:
+    def _ensure_segmenter(self, start_sample: int, cfg: ASRSettings) -> AdaptiveSegmenter:
+        # Derive conservative min_start_db from manual VAD threshold only if user raised it above default
+        min_start_db = -58.0
+        min_stay_db = -61.0
+        vad_thresh = float(cfg.vad_rms_threshold or 0.008)
+        if vad_thresh > 0.012:
+            # User explicitly tightened VAD for a very noisy environment
+            user_db = max(-58.0, min(-22.0, 20.0 * float(np.log10(vad_thresh))))
+            min_start_db = user_db
+            min_stay_db = user_db - 3.5
+
+        if self._segmenter is None:
+            max_ms = int(max(10.0, min(28.0, float(cfg.max_segment_sec or 20.0))) * 1000)
+            tuning = SegmenterTuning(
+                max_ms=max_ms,
+                min_start_db=min_start_db,
+                min_stay_db=min_stay_db,
+            )
+            self._segmenter = AdaptiveSegmenter(
+                start_sample=start_sample,
+                sample_rate=self._sample_rate,
+                tuning=tuning,
+            )
+        else:
+            self._segmenter.t.min_start_db = min_start_db
+            self._segmenter.t.min_stay_db = min_stay_db
+        return self._segmenter
+
+    def _slice_audio_buf(self, start_sample: int, end_sample: int) -> np.ndarray:
+        if self._audio_buf.size == 0 or end_sample <= start_sample:
+            return np.zeros(0, dtype=np.float32)
+        s0 = max(0, start_sample - self._buf_start_sample)
+        s1 = min(self._audio_buf.size, end_sample - self._buf_start_sample)
+        if s1 <= s0:
+            return np.zeros(0, dtype=np.float32)
+        return self._audio_buf[s0:s1]
+
+    def _trim_audio_buf(self) -> None:
+        if self._segmenter is None or self._audio_buf.size == 0:
             return
-        self._stream_state = self._session.init_streaming(
-            context=self._build_context(cfg),
-            language=self._resolve_language(cfg),
-            chunk_size_sec=max(1.0, float(cfg.chunk_interval_sec or 2.0)),
-            max_context_sec=max(10.0, float(cfg.max_segment_sec or 28.0)),
-            sample_rate=self._sample_rate,
-            reuse_window_prefix=True,
-            commit_at_silence=True,
-            commit_lookback_sec=2.0,
-            commit_min_silence_sec=0.12,
-        )
-        self._window_start_sample = start_sample
-        self._window_end_sample = start_sample
-        self._last_lang_reset_sample = start_sample
-        self._last_committed_len = 0
-        self._speech_active = False
-        self._silence_samples = 0
+        keep_from = self._segmenter.tiled_sample
+        if self._segmenter.open_range is not None:
+            keep_from = min(keep_from, self._segmenter.open_range[0])
+        # Keep 0.5s extra lookback margin for lead_ms padding
+        keep_from = max(self._buf_start_sample, keep_from - self._sample_rate // 2)
+        drop = keep_from - self._buf_start_sample
+        if drop > self._sample_rate:
+            self._audio_buf = self._audio_buf[drop:].copy()
+            self._buf_start_sample = keep_from
+
+    def _transcribe_clean(
+        self, audio_f32: np.ndarray, cfg: ASRSettings, *, retry_on_echo: bool = True
+    ) -> str:
+        """Run a fresh clean Qwen3-ASR pass; auto-retry without context if prompt echoes, and snip repetition loops."""
+        if self._session is None or audio_f32.size < int(0.12 * self._sample_rate):
+            return ""
+        # Official Qwen3-ASR 0.5s floor prevents edge instability on short Japanese interjections (e.g. えっ？)
+        pcm = audio_f32
+        min_len = self._sample_rate // 2
+        if pcm.size < min_len:
+            pcm = np.pad(pcm, (0, min_len - pcm.size), mode="constant")
+
+        ctx = self._build_context(cfg)
+        lang = self._resolve_language(cfg)
+        res = self._session.transcribe((pcm, self._sample_rate), context=ctx, language=lang)
+        text = strip_repeated_tail((getattr(res, "text", "") or "").strip())
+
+        # If model recited our hotword instructions instead of speech, re-decode cleanly without context!
+        if retry_on_echo and ctx and is_prompt_leak(text, ctx):
+            res2 = self._session.transcribe((pcm, self._sample_rate), context="", language=lang)
+            text = strip_repeated_tail((getattr(res2, "text", "") or "").strip())
+            if is_prompt_leak(text, ctx):
+                return ""
+        elif is_prompt_leak(text, ctx):
+            return ""
+        return text
 
     def _step_sync(
         self,
@@ -460,14 +603,14 @@ class LocalQwen3ASREngine:
                 load_error = res.get("error") or "Local ASR model load failed"
 
         tail = self._pending_tail
-        open_start = self._window_start_sample if self._window_is_open() else start_sample
+        open_start = self._open_start(start_sample)
         try:
             if load_error:
                 raise RuntimeError(load_error)
             out = self._decode_step(audio_f32, start_sample, end_sample, cfg, model_id)
         except Exception as e:
             raise self._fail(e, tail, open_start) from e
-        out.open_start_sample = self._window_start_sample if self._window_is_open() else end_sample
+        out.open_start_sample = self._open_start(end_sample)
         out.held_tail = self._pending_tail
         return self._drain_carried(out)
 
@@ -480,110 +623,62 @@ class LocalQwen3ASREngine:
         model_id: str,
     ) -> ASRStepOutput:
         t0 = time.time()
-        vad_thresh = max(0.0005, float(cfg.vad_rms_threshold or 0.008))
-        is_speech, tail_is_quiet = has_speech_activity(audio_f32, vad_thresh, self._sample_rate)
-        committed: list[tuple[int, int, str]] = []
         label = "本地 Qwen3 0.6B" if "0.6B" in model_id else "本地 Qwen3 1.7B"
 
-        if not self._speech_active and not is_speech:
-            # Release any held incomplete tail if silence has persisted
-            if self._pending_tail is not None and (end_sample - self._pending_tail[1]) > int(2.5 * self._sample_rate):
-                p0, p1, p_txt = self._pending_tail
-                self._pending_tail = None
-                committed.append((p0, p1, p_txt))
-            return ASRStepOutput(
-                committed_texts=committed,
-                draft_text="",
-                draft_start_sample=end_sample,
-                draft_end_sample=end_sample,
-                engine_label=label,
-                elapsed_sec=time.time() - t0,
-            )
-
-        if self._stream_state is None or not self._speech_active:
-            self._reset_stream_sync(cfg, start_sample)
-            self._speech_active = True
-
-        # Prevent code-switching lock-in to Chinese during zh-ja mixed utterances
-        reset_samples = int(max(6.0, float(cfg.reset_lang_interval_sec or 18.0)) * self._sample_rate)
-        if self._resolve_language(cfg) is None and (end_sample - self._last_lang_reset_sample) >= reset_samples:
-            if hasattr(self._stream_state, "_window_language"):
-                self._stream_state._window_language = None
-            self._last_lang_reset_sample = end_sample
-
-        self._stream_state = self._session.feed_audio(audio_f32, self._stream_state)
-        self._window_end_sample = end_sample
-
-        if is_speech:
-            self._silence_samples = 0
+        # Reset rolling audio buffer & segmenter if audio jumped across a gap or new session started
+        if self._segmenter is None or start_sample != self._buf_end_sample:
+            self._segmenter = None
+            self._audio_buf = audio_f32.astype(np.float32, copy=True)
+            self._buf_start_sample = start_sample
+            self._buf_end_sample = end_sample
+            self._last_preview_text = ""
+            self._last_preview_open_start = -1
         else:
-            self._silence_samples += audio_f32.size
+            if audio_f32.size > 0:
+                self._audio_buf = np.concatenate((self._audio_buf, audio_f32.astype(np.float32, copy=False)))
+            self._buf_end_sample = end_sample
 
-        # Check if mlx-qwen3-asr itself committed an older window
-        cur_committed = (getattr(self._stream_state, "committed_text", "") or "").strip()
-        if len(cur_committed) > self._last_committed_len:
-            delta_committed = cur_committed[self._last_committed_len :].strip()
-            self._last_committed_len = len(cur_committed)
-            # The library cuts at a pause and carries the audio after it into the new window
-            live = len(getattr(self._stream_state, "audio_accum", ())) + len(getattr(self._stream_state, "buffer", ()))
-            new_start = max(self._window_start_sample, end_sample - live)
-            if delta_committed:
+        seg = self._ensure_segmenter(start_sample, cfg)
+        pieces = seg.push(audio_f32)
+
+        committed: list[tuple[int, int, str]] = []
+        silent_ranges: list[tuple[int, int]] = []
+        max_samples_cut = int((seg.t.max_ms / 1000.0 - 0.8) * self._sample_rate)
+
+        for piece in pieces:
+            if piece.kind == "silence":
+                silent_ranges.append((piece.start_sample, piece.end_sample))
+                # Release any held incomplete tail if a clear silence stretch followed
+                if self._pending_tail is not None and (piece.end_sample - self._pending_tail[1]) > int(2.2 * self._sample_rate):
+                    p0, p1, p_txt = self._pending_tail
+                    self._pending_tail = None
+                    committed.append((p0, p1, p_txt))
+                continue
+
+            # Finalized speech utterance -> run a clean, unpoisoned full-utterance decode!
+            piece_pcm = self._slice_audio_buf(piece.start_sample, piece.end_sample)
+            if piece_pcm.size == 0:
+                continue
+            final_text = self._transcribe_clean(piece_pcm, cfg, retry_on_echo=True)
+            is_forced = (piece.end_sample - piece.start_sample) >= max_samples_cut
+            if final_text:
                 committed.extend(
                     self._emit_clean_sentences(
-                        delta_committed,
-                        self._window_start_sample,
-                        new_start,
+                        final_text,
+                        piece.start_sample,
+                        piece.end_sample,
                         cfg,
-                        is_forced_cut=True,
+                        is_forced_cut=is_forced,
                     )
                 )
-            self._window_start_sample = new_start
+            else:
+                silent_ranges.append((piece.start_sample, piece.end_sample))
 
-        win_dur_sec = (self._window_end_sample - self._window_start_sample) / float(self._sample_rate)
-        silence_sec = self._silence_samples / float(self._sample_rate)
-        raw_draft = (getattr(self._stream_state, "window_text", "") or "").strip()
-        draft_text = "" if is_prompt_leak(raw_draft, self._build_context(cfg)) else raw_draft
-
-        # Avoid premature mid-word cuts: require >= 0.70s quiet tail + >= 10 chars + clean sentence punctuation
-        ends_sentence = bool(draft_text) and draft_text[-1] in SENTENCE_END_CHARS
-        sentence_pause_commit = (
-            ends_sentence and tail_is_quiet and win_dur_sec >= 3.5 and len(draft_text) >= 10
-        )
-        max_hit = win_dur_sec >= float(cfg.max_segment_sec or 28.0)
-        silence_hit = silence_sec >= float(cfg.vad_silence_commit_sec or 1.2)
-        need_finalize = silence_hit or sentence_pause_commit or max_hit
-
-        # Force-release any _pending_tail that has waited > 15s (e.g. teacher turned to whiteboard)
-        if self._pending_tail is not None and (end_sample - self._pending_tail[1]) > int(15.0 * self._sample_rate):
-            p0, p1, p_txt = self._pending_tail
-            self._pending_tail = None
-            committed.append((p0, p1, p_txt))
-
-        if need_finalize:
-            final_state = self._session.finish_streaming(self._stream_state)
-            full_text = (getattr(final_state, "text", "") or "").strip()
-            tail_text = (
-                full_text[self._last_committed_len :].strip()
-                if self._last_committed_len <= len(full_text)
-                else full_text
-            )
-            if tail_text:
-                committed.extend(
-                    self._emit_clean_sentences(
-                        tail_text,
-                        self._window_start_sample,
-                        self._window_end_sample,
-                        cfg,
-                        is_forced_cut=max_hit and not (silence_hit or sentence_pause_commit),
-                    )
-                )
-            self._stream_state = None
-            self._speech_active = False
-            self._silence_samples = 0
-            draft_text = ""
-            # Periodically release MLX temporary buffers during 4-hour lectures
+            # Clear preview cache once utterance finalized
+            self._last_preview_text = ""
+            self._last_preview_open_start = -1
             self._commits_since_cache_clear += 1
-            if self._commits_since_cache_clear >= 8:
+            if self._commits_since_cache_clear >= 10:
                 self._commits_since_cache_clear = 0
                 try:
                     import mlx.core as mx
@@ -592,9 +687,42 @@ class LocalQwen3ASREngine:
                 except Exception:
                     pass
 
-        # Show pending stitched prefix in live preview so UI never loses continuity
+        # Force-release any _pending_tail that has waited > 15s (e.g. teacher paused at whiteboard)
+        if self._pending_tail is not None and (end_sample - self._pending_tail[1]) > int(15.0 * self._sample_rate):
+            p0, p1, p_txt = self._pending_tail
+            self._pending_tail = None
+            committed.append((p0, p1, p_txt))
+
+        # Live preview for currently open utterance (decoupled from final pass so errors never stick!)
+        draft_text = ""
+        draft_start = end_sample
+        draft_end = end_sample
+        open_r = seg.open_range
+        if open_r is not None:
+            o0, o1 = open_r
+            draft_start, draft_end = o0, o1
+            open_dur_sec = (o1 - o0) / float(self._sample_rate)
+            now_ts = time.time()
+            should_refresh = (
+                open_dur_sec >= 0.65
+                and (
+                    self._last_preview_open_start != o0
+                    or (now_ts - self._last_preview_ts) >= 1.0
+                )
+            )
+            if should_refresh:
+                open_pcm = self._slice_audio_buf(o0, o1)
+                if open_pcm.size >= int(0.6 * self._sample_rate):
+                    prev_txt = self._transcribe_clean(open_pcm, cfg, retry_on_echo=False)
+                    self._last_preview_text = prev_txt
+                    self._last_preview_ts = now_ts
+                    self._last_preview_open_start = o0
+            draft_text = self._last_preview_text if self._last_preview_open_start == o0 else ""
+
+        self._trim_audio_buf()
+
         display_draft = draft_text
-        display_start = self._window_start_sample
+        display_start = draft_start
         if self._pending_tail is not None and display_draft:
             display_draft = self._pending_tail[2] + display_draft
             display_start = self._pending_tail[0]
@@ -603,27 +731,40 @@ class LocalQwen3ASREngine:
             committed_texts=committed,
             draft_text=display_draft,
             draft_start_sample=display_start,
-            draft_end_sample=self._window_end_sample,
+            draft_end_sample=draft_end,
             engine_label=label,
             elapsed_sec=time.time() - t0,
+            silent_ranges=silent_ranges,
         )
 
     def _flush_window(self, cfg: ASRSettings) -> list[tuple[int, int, str]]:
-        tail, open_start = self._pending_tail, self._window_start_sample
+        tail, open_start = self._pending_tail, self._open_start(self._buf_end_sample)
         committed: list[tuple[int, int, str]] = []
         try:
-            if self._session is not None and self._window_is_open():
-                final_state = self._session.finish_streaming(self._stream_state)
-                full_text = (getattr(final_state, "text", "") or "").strip()
-                committed = self._emit_clean_sentences(
-                    full_text[self._last_committed_len :].strip(),
-                    self._window_start_sample,
-                    self._window_end_sample,
-                    cfg,
-                    flush_all=True,
-                )
-            elif tail is not None:
-                committed = [tail]
+            if self._session is not None and self._segmenter is not None:
+                pieces = self._segmenter.finish(end_sample=self._buf_end_sample)
+                for piece in pieces:
+                    if piece.kind != "speech":
+                        continue
+                    piece_pcm = self._slice_audio_buf(piece.start_sample, piece.end_sample)
+                    if piece_pcm.size == 0:
+                        continue
+                    txt = self._transcribe_clean(piece_pcm, cfg, retry_on_echo=True)
+                    if txt:
+                        committed.extend(
+                            self._emit_clean_sentences(
+                                txt,
+                                piece.start_sample,
+                                piece.end_sample,
+                                cfg,
+                                flush_all=True,
+                            )
+                        )
+            if self._pending_tail is not None:
+                p0, p1, p_txt = self._pending_tail
+                self._pending_tail = None
+                if not any(c[0] == p0 and c[2] == p_txt for c in committed):
+                    committed.insert(0, (p0, p1, p_txt))
         except Exception as e:
             raise self._fail(e, tail, open_start) from e
         self.reset_stream()
@@ -632,16 +773,17 @@ class LocalQwen3ASREngine:
     def _flush_sync(self, cfg: ASRSettings) -> ASRStepOutput:
         t0 = time.time()
         model_id = self._loaded_model_id or cfg.local_model
+        end_s = self._buf_end_sample
         committed = self._flush_window(cfg)
         return self._drain_carried(
             ASRStepOutput(
                 committed_texts=committed,
                 draft_text="",
-                draft_start_sample=self._window_end_sample,
-                draft_end_sample=self._window_end_sample,
+                draft_start_sample=end_s,
+                draft_end_sample=end_s,
                 engine_label="本地 Qwen3 0.6B" if "0.6B" in model_id else "本地 Qwen3 1.7B",
                 elapsed_sec=time.time() - t0,
-                open_start_sample=self._window_end_sample,
+                open_start_sample=end_s,
             )
         )
 
@@ -651,16 +793,20 @@ class LocalQwen3ASREngine:
             res = self._load_sync(model_id)
             if not res.get("ok"):
                 raise RuntimeError(res.get("error") or "Local ASR model load failed")
-        if not has_speech_activity(audio_f32, max(0.0005, float(cfg.vad_rms_threshold or 0.008)), self._sample_rate)[0]:
+        if audio_f32.size == 0:
             return ""
-        context = self._build_context(cfg)
-        result = self._session.transcribe(
-            (audio_f32, self._sample_rate),
-            context=context,
-            language=self._resolve_language(cfg),
-        )
-        text = (getattr(result, "text", "") or "").strip()
-        return "" if is_prompt_leak(text, context) else text
+        seg = AdaptiveSegmenter(start_sample=0, sample_rate=self._sample_rate)
+        pieces = seg.push(audio_f32) + seg.finish(end_sample=audio_f32.size)
+        speech_pieces = [p for p in pieces if p.kind == "speech"]
+        if not speech_pieces:
+            return ""
+        texts: list[str] = []
+        for p in speech_pieces:
+            sub = audio_f32[p.start_sample : p.end_sample]
+            t = self._transcribe_clean(sub, cfg, retry_on_echo=True)
+            if t:
+                texts.append(t)
+        return " ".join(texts).strip()
 
     async def step(
         self, audio_f32: np.ndarray, start_sample: int, end_sample: int, cfg: ASRSettings
@@ -680,9 +826,12 @@ class LocalQwen3ASREngine:
 
     def reset_stream(self) -> None:
         """Forget the open window. Callers must first commit its text or record its audio as a gap."""
-        self._stream_state = None
-        self._speech_active = False
-        self._silence_samples = 0
+        self._segmenter = None
+        self._audio_buf = np.zeros(0, dtype=np.float32)
+        self._buf_start_sample = 0
+        self._buf_end_sample = 0
+        self._last_preview_text = ""
+        self._last_preview_open_start = -1
         self._pending_tail = None
 
     async def begin_session(self) -> None:

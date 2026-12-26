@@ -81,6 +81,18 @@ def test_recorder_rolling_parts() -> None:
     clip_bytes = store.extract_clip_wav_bytes(start_sec=10.5, duration_sec=6.0, pre_roll_sec=1.5)
     assert clip_bytes[:4] == b"RIFF" and len(clip_bytes) > 100000
 
+    # Verify virtual full-session WAV stream byte-level exactness across part boundary
+    total_bytes, total_samples, sr = store.stream_wav_metadata()
+    assert total_bytes == 44 + total_samples * 2 and sr == 16000
+    hdr = store.read_virtual_wav_bytes(0, 43)
+    assert hdr[:4] == b"RIFF" and hdr[8:12] == b"WAVE"
+    # Byte range corresponding to samples [9*16000, 12*16000) across part_0000 -> part_0001
+    b0 = 44 + 9 * 16000 * 2
+    b1 = 44 + 12 * 16000 * 2 - 1
+    stream_slice = store.read_virtual_wav_bytes(b0, b1)
+    assert len(stream_slice) == 3 * 16000 * 2
+    assert np.array_equal(np.frombuffer(stream_slice, dtype="<i2"), cross)
+
     # Merge export
     merged = store.export_merged_audio()
     assert len(merged) == 1 and merged[0].exists()

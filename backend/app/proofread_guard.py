@@ -33,7 +33,10 @@ ERROR_EXAMPLE_CUES = (
 NEGATION_RE = re.compile(
     r"(ませんでした|なかった|ません|じゃない|ではない|ない|ずに|[不没無无非未否勿莫毋别別甭])"
 )
+ZH_NEGATION_RE = re.compile(r"[不没無无非未否勿莫毋别別甭]")
 NUMBER_RE = re.compile(r"[0-9０-９零〇一二三四五六七八九十百千万萬亿億两兩半几幾]")
+# Matches Japanese romaji-like Latin words even when directly adjacent to Chinese chars (e.g. '叫otos，otos的话')
+ROMAJI_WORD_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]*[a-z][A-Za-z]*(?![A-Za-z])")
 # The teacher is naming a word rather than using it, so the word may be Japanese even without kana
 WORD_MENTION_RE = re.compile(r"(读作|读成|念作|念成|写作|写成|叫做|这个词|单词|汉字|日语|日文)")
 QUOTED_RE = re.compile(
@@ -109,6 +112,37 @@ def evaluate_refinement_guard(
 
     if any(cue in f"{prev_text}\n{o}\n{next_text}" for cue in ERROR_EXAMPLE_CUES):
         return _pending("检测到示错例句信号，已保留原句待确认")
+
+    # Safe fast-path: converting ASR-output Japanese Romaji (e.g. 'ano simi masen', 'sakihodo', 'otos')
+    # into proper Japanese kana/kanji is always desired by students, provided no numbers/Chinese negations
+    # or surrounding Chinese prose were altered.
+    orig_romaji = ROMAJI_WORD_RE.findall(o)
+    cand_romaji = ROMAJI_WORD_RE.findall(c)
+    if (
+        orig_romaji
+        and len(cand_romaji) < len(orig_romaji)
+        and RE_KANA.search(c)
+        and not RE_KANA.search(o)
+        and NUMBER_RE.findall(o) == NUMBER_RE.findall(c)
+        and ZH_NEGATION_RE.findall(o) == ZH_NEGATION_RE.findall(c)
+    ):
+        # Verify non-Romaji Chinese characters in original remain preserved intact in candidate
+        orig_zh = [ch for ch in o if _is_simplified_chinese(ch)]
+        cand_zh_str = "".join(ch for ch in c if RE_KANJI.match(ch))
+        if not orig_zh:
+            # Pure Romaji utterance -> Japanese kana/kanji (e.g. "ano simi masen。" -> "あの、すみません。")
+            return GuardResult("auto_apply", "罗马音转日语假名", c)
+        # Check every original Simplified Chinese character appears in order in candidate (allowing at most 1 homophone fix)
+        pos = 0
+        matched = 0
+        for ch in orig_zh:
+            idx = cand_zh_str.find(ch, pos)
+            if idx != -1:
+                matched += 1
+                pos = idx + 1
+        if matched >= len(orig_zh) - 1 and (matched / len(orig_zh)) >= 0.85:
+            return GuardResult("auto_apply", "罗马音转日语假名", c)
+
     if RE_KANA.findall(o) != RE_KANA.findall(c):
         return _pending("涉及日语假名或句式改动，请核对后采纳")
     if NEGATION_RE.findall(o) != NEGATION_RE.findall(c):

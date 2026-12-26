@@ -1,6 +1,6 @@
 """P0-2, P0-3: the recorder never overwrites sound and never depends on whoever reads its output."""
 import json
-import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -47,6 +47,7 @@ class RecorderTest(unittest.TestCase):
             for f in (p.stdout, p.stderr):
                 if f:
                     f.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
 
     def start(self, d, wav, *extra, out=subprocess.DEVNULL):
         p = subprocess.Popen([str(_env.RECORDER), "--session-dir", str(d), "--simulate-wav", str(wav), *extra],

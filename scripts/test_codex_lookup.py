@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -33,7 +34,7 @@ async def main() -> None:
         target=target,
         system_prompt=LOOKUP_SYSTEM_PROMPT,
         user_prompt=prompt,
-        codex_path="/Users/yukio/bin/codex",
+        codex_path=shutil.which("codex") or str(Path.home() / "bin" / "codex"),
         timeout_sec=45.0,
     ):
         if first is None:

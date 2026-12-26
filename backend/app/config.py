@@ -2,10 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Optional
+
+
+def _default_cli_path(name: str, fallback_rel: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    cand = Path.home() / fallback_rel
+    return str(cand)
 
 APP_NAME = "KotoNote"
 KEYCHAIN_SERVICE = "com.kotonote.app"
@@ -41,12 +50,16 @@ class ASRSettings:
     max_segment_sec: float = 28.0
     vad_rms_threshold: float = 0.008  # lightweight energy VAD to avoid silence hallucinations
     vad_silence_commit_sec: float = 1.1
+    capture_source: str = "mic"  # mic | system | system_and_mic
+    capture_app_bundle: str = ""  # empty = all system audio (excluding KotoNote itself)
     device_uid: str = ""
-    hotwords: str = "会話,出会い,てくれる,てもらう,貸す,借りる,あげる,くれる,もらう,敬語,丁寧語,謙譲語,尊敬語"
+    hotwords: str = ""
     enable_cloud_refine: bool = False  # legacy Gemini audio refine flag (disabled in pure agy CLI mode)
     enable_realtime_proofread: bool = True  # real-time batch correction + contextual furigana via agy CLI
     proofread_model: str = "gemini-4-hydrogen"
     proofread_effort: str = "low"
+    reproofread_model: str = "gemini-4-neon"
+    reproofread_effort: str = "medium"
     proofread_fallback_codex: bool = False  # optional zero-key Codex fallback if agy is unavailable
     enable_furigana: bool = True  # show Japanese kanji + furigana (<ruby>) above Japanese spans
 
@@ -91,8 +104,8 @@ class AppSettings:
     expected_hours: float = 4.0
     context_window_before: int = 12
     context_window_after: int = 6
-    codex_path: str = "/Users/yukio/bin/codex"
-    agy_path: str = "/Users/yukio/.local/bin/agy"
+    codex_path: str = field(default_factory=lambda: _default_cli_path("codex", "bin/codex"))
+    agy_path: str = field(default_factory=lambda: _default_cli_path("agy", ".local/bin/agy"))
     google_drive_dir: str = ""  # empty -> auto-detect ~/Library/CloudStorage/GoogleDrive-*/我的云端硬盘/KotoNote 日语课堂
     always_on_top: bool = False
 
@@ -110,6 +123,16 @@ class AppSettings:
             # Pure local ASR + Antigravity CLI mode: migrate any legacy cloud API ASR settings cleanly
             valid["provider"] = "local_qwen3"
             valid["enable_cloud_refine"] = False
+            cs = str(valid.get("capture_source", "mic")).strip().lower()
+            valid["capture_source"] = cs if cs in ("mic", "system", "system_and_mic") else "mic"
+            valid["capture_app_bundle"] = str(valid.get("capture_app_bundle") or "").strip()
+            # Clear legacy hardcoded lesson-specific default hotwords so unrelated words don't echo during silence
+            if (valid.get("hotwords") or "").strip() in (
+                "会話,出会い,てくれる,てもらう,貸す,借りる,あげる,くれる,もらう,敬語,丁寧語",
+                "会話,出会い,てくれる,てもらう,貸す,借りる,あげる,くれる,もらう,敬語,丁寧語,謙譲語,尊敬語",
+                "てくれる,てもらう,貸す,借りる,あげる,くれる,もらう,敬語,丁寧語,謙譲語,尊敬語",
+            ):
+                valid["hotwords"] = ""
             base.asr = ASRSettings(**{**asdict(base.asr), **valid})
         for field_name in ("lookup_llm", "summary_llm", "fallback_llm"):
             val = raw.get(field_name)
@@ -380,13 +403,23 @@ def estimate_cost_info(settings: AppSettings) -> dict[str, Any]:
     )
     pr_on = bool(settings.asr.enable_realtime_proofread)
     pr_m = settings.asr.proofread_model or "gemini-4-hydrogen"
+    repr_m = settings.asr.reproofread_model or "gemini-4-neon"
+    cs_map = {
+        "mic": "麦克风（面授课堂）",
+        "system": "纯系统内录（网课/视频，自动排除 KotoNote 自身）",
+        "system_and_mic": "系统内录 + 麦克风混录（互动网课）",
+    }
+    cs_label = cs_map.get(settings.asr.capture_source, "麦克风")
     return {
         "expected_hours": hours,
         "estimated_audio_disk_mb": disk_mb,
+        "capture_source_label": cs_label,
         "asr_cost": "¥0（本机 MLX 离线转写 + 原生离线振假名）",
-        "audio_destination": "仅保留在本机硬盘（全程不上传任何课堂音频）",
+        "audio_destination": f"收音：{cs_label} ｜ 仅保留在本机硬盘（全程不上传任何课堂音频）",
         "proofread_destination": (
-            f"仅发送定稿文字批次至反重力 CLI（{pr_m}），不发音频" if pr_on else "已关闭（仅本机离线振假名）"
+            f"实时自动改写：{pr_m} ｜ 手动「🔄 重改」：{repr_m}（均走反重力 CLI，不发音频）"
+            if pr_on
+            else f"实时自动改写已关闭 ｜ 手动「🔄 重改」：{repr_m}"
         ),
         "lookup_destination": f"仅发送选中片段与前后语境至反重力 CLI（{lookup_m}）",
         "summary_destination": f"发送完整逐字稿与疑难本至反重力 CLI（{summary_m}）",

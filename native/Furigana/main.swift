@@ -105,7 +105,7 @@ func alignKanjiAndReading(surface: String, reading: String) -> String {
     if coreSurf == coreRead {
         return surface
     }
-    return "\(prefix)\(coreSurf)[\(coreRead)]\(suffix)"
+    return "\(prefix){\(coreSurf)|\(coreRead)}\(suffix)"
 }
 
 func annotateJapaneseSpan(_ text: String) -> String {

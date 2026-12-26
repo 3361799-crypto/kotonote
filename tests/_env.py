@@ -1,5 +1,7 @@
 """Import first: isolates every test from the user's real recordings, settings and models."""
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 import wave
@@ -9,6 +11,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 TMP = Path(tempfile.mkdtemp(prefix="kotonote_test_"))
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 os.environ.setdefault("KOTONOTE_DATA_DIR", str(TMP / "data"))
 os.environ.setdefault("KOTONOTE_SUPPORT_DIR", str(TMP / "support"))
 os.environ.setdefault("KOTONOTE_TOKEN", "mac-token")

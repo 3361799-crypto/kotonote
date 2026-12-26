@@ -252,6 +252,14 @@ class SessionIndexDB:
         with self._lock, self._connect() as conn:
             conn.execute(f"UPDATE sessions SET {', '.join(fields)} WHERE id = ?", vals)
 
+    def delete_session(self, session_id: str) -> Optional[dict[str, Any]]:
+        meta = self.get_session(session_id)
+        if not meta:
+            return None
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        return meta
+
 
 class SessionStorage:
     """Per-session SQLite + human-readable Markdown/JSON mirror in session directory."""
@@ -267,6 +275,8 @@ class SessionStorage:
         self.handout_txt_path = self.session_dir / "handout.txt"
         self.handout_terms_path = self.session_dir / "handout_terms.json"
         self._lock = threading.Lock()
+        self._export_lock = threading.Lock()
+        self._export_timer: Optional[threading.Timer] = None
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -323,6 +333,37 @@ class SessionStorage:
                     status TEXT NOT NULL DEFAULT 'pending',
                     created_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS coverage (
+                    start_sample INTEGER PRIMARY KEY,
+                    end_sample INTEGER NOT NULL,
+                    outcome TEXT NOT NULL DEFAULT 'text',
+                    segment_id INTEGER DEFAULT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    at_sec REAL NOT NULL,
+                    kind TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_events_at ON events(at_sec);
+
+                CREATE TABLE IF NOT EXISTS ai_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT 'agy',
+                    model TEXT NOT NULL DEFAULT '',
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    thinking_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    duration_sec REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_ai_usage_task ON ai_usage(task);
 
                 CREATE TABLE IF NOT EXISTS lookups (
                     id TEXT PRIMARY KEY,
@@ -415,14 +456,186 @@ class SessionStorage:
                 (start_sample, end_sample, start_sec, end_sec, text, text, valid_ruby, image_relpath, status, engine, now),
             )
             seg_id = cur.lastrowid
+            if end_sample > start_sample and not image_relpath:
+                conn.execute(
+                    "INSERT OR REPLACE INTO coverage (start_sample, end_sample, outcome, segment_id) VALUES (?, ?, 'text', ?)",
+                    (start_sample, end_sample, seg_id),
+                )
             row = conn.execute("SELECT * FROM segments WHERE id = ?", (seg_id,)).fetchone()
             seg = dict(row)
         try:
-            self.sync_transcript_md()
+            self.schedule_sync_transcript_md()
         except OSError:
             # The line is safe in the database; an error here would make the caller add it twice
             log.exception("could not update transcript.md")
         return seg
+
+    def record_silence_coverage(self, start_sample: int, end_sample: int) -> None:
+        if end_sample <= start_sample:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO coverage (start_sample, end_sample, outcome, segment_id) VALUES (?, ?, 'silence', NULL)",
+                (int(start_sample), int(end_sample)),
+            )
+
+    def add_event(self, at_sec: float, kind: str, text: str) -> dict[str, Any]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO events (at_sec, kind, text, created_at) VALUES (?, ?, ?, ?)",
+                (max(0.0, float(at_sec)), str(kind), str(text).strip(), now),
+            )
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
+            ev = dict(row)
+        try:
+            self.schedule_sync_transcript_md()
+        except OSError:
+            pass
+        return ev
+
+    def list_events(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM events ORDER BY at_sec ASC, id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def record_ai_usage(
+        self,
+        *,
+        task: str,
+        provider: str,
+        model: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        thinking_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        total_tokens: int = 0,
+        duration_sec: float = 0.0,
+    ) -> dict[str, Any]:
+        in_t = max(0, int(input_tokens))
+        out_t = max(0, int(output_tokens))
+        think_t = max(0, int(thinking_tokens))
+        cache_t = max(0, int(cache_read_tokens))
+        tot_t = max(in_t + out_t, int(total_tokens))
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_usage (
+                    task, provider, model, input_tokens, output_tokens, thinking_tokens,
+                    cache_read_tokens, total_tokens, duration_sec, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(task),
+                    str(provider or "agy"),
+                    str(model or ""),
+                    in_t,
+                    out_t,
+                    think_t,
+                    cache_t,
+                    tot_t,
+                    max(0.0, float(duration_sec)),
+                    now,
+                ),
+            )
+        return self.get_ai_usage_summary()
+
+    def get_ai_usage_summary(self) -> dict[str, Any]:
+        tasks = ("proofread", "reproofread", "lookup", "summary")
+        by_task: dict[str, dict[str, Any]] = {
+            t: {
+                "calls": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "thinking_tokens": 0,
+                "cache_read_tokens": 0,
+                "total_tokens": 0,
+                "duration_sec": 0.0,
+                "last_model": "",
+            }
+            for t in tasks
+        }
+        totals = {
+            "calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "cache_read_tokens": 0,
+            "total_tokens": 0,
+            "duration_sec": 0.0,
+        }
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT task, COUNT(*) AS calls,
+                       SUM(input_tokens) AS in_t,
+                       SUM(output_tokens) AS out_t,
+                       SUM(thinking_tokens) AS think_t,
+                       SUM(cache_read_tokens) AS cache_t,
+                       SUM(total_tokens) AS tot_t,
+                       SUM(duration_sec) AS dur_s
+                FROM ai_usage
+                GROUP BY task
+                """
+            ).fetchall()
+            last_models = conn.execute(
+                """
+                SELECT u.task, u.model
+                FROM ai_usage u
+                INNER JOIN (SELECT task, MAX(id) AS max_id FROM ai_usage GROUP BY task) m
+                ON u.id = m.max_id
+                """
+            ).fetchall()
+        lm_map = {str(r["task"]): str(r["model"] or "") for r in last_models}
+        for r in rows:
+            t = str(r["task"])
+            slot = by_task.setdefault(
+                t,
+                {
+                    "calls": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "thinking_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "total_tokens": 0,
+                    "duration_sec": 0.0,
+                    "last_model": "",
+                },
+            )
+            c = int(r["calls"] or 0)
+            in_t = int(r["in_t"] or 0)
+            out_t = int(r["out_t"] or 0)
+            think_t = int(r["think_t"] or 0)
+            cache_t = int(r["cache_t"] or 0)
+            tot_t = int(r["tot_t"] or 0)
+            dur_s = round(float(r["dur_s"] or 0.0), 2)
+            slot.update(
+                {
+                    "calls": c,
+                    "input_tokens": in_t,
+                    "output_tokens": out_t,
+                    "thinking_tokens": think_t,
+                    "cache_read_tokens": cache_t,
+                    "total_tokens": tot_t,
+                    "duration_sec": dur_s,
+                    "last_model": lm_map.get(t, ""),
+                }
+            )
+            totals["calls"] += c
+            totals["input_tokens"] += in_t
+            totals["output_tokens"] += out_t
+            totals["thinking_tokens"] += think_t
+            totals["cache_read_tokens"] += cache_t
+            totals["total_tokens"] += tot_t
+            totals["duration_sec"] = round(totals["duration_sec"] + dur_s, 2)
+
+        denom = totals["input_tokens"] + totals["cache_read_tokens"]
+        cache_hit_rate = round((totals["cache_read_tokens"] / denom) * 100.0, 1) if denom > 0 else 0.0
+        return {
+            "totals": {**totals, "cache_hit_rate": cache_hit_rate},
+            "by_task": by_task,
+        }
 
     def edit_segment(
         self,
@@ -447,7 +660,7 @@ class SessionStorage:
             row = conn.execute("SELECT * FROM segments WHERE id = ?", (segment_id,)).fetchone()
             seg = dict(row) if row else None
         if seg:
-            self.sync_transcript_md()
+            self.schedule_sync_transcript_md()
         return seg
 
     def refine_segment(
@@ -460,6 +673,7 @@ class SessionStorage:
         next_text: str = "",
         handout_terms: Sequence[str] = (),
         furigana_fn: Optional[Callable[[str], str]] = None,
+        allow_locked: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Apply AI batch correction + contextual furigana under the 4-layer Japanese safety guard."""
         cleaned = (refined_text or "").strip()
@@ -467,20 +681,25 @@ class SessionStorage:
             return None
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM segments WHERE id = ?", (segment_id,)).fetchone()
-            if not row or row["edited_text"]:
-                # Manual student edits always win; discard stale AI suggestions
+            if not row:
                 return None
-            if row["user_locked"]:
+            if not allow_locked and row["edited_text"]:
+                # Manual student edits always win during automatic background proofreading
+                return None
+            if not allow_locked and row["user_locked"]:
                 # The user already decided on this wording; only its furigana may still improve
                 orig = (row["text"] or "").strip()
                 if cleaned != orig:
                     return None
                 guard = GuardResult("noop")
             else:
-                orig = (row["raw_text"] or row["text"] or "").strip()
+                orig = (row["edited_text"] or row["text"] or "").strip() if allow_locked else (row["raw_text"] or row["text"] or "").strip()
                 guard = evaluate_refinement_guard(
                     orig, cleaned, prev_text=prev_text, next_text=next_text, handout_terms=handout_terms
                 )
+                # When user explicitly clicked re-proofread on an already-locked/edited line, show as pending confirmation instead of overwriting silently
+                if allow_locked and (row["edited_text"] or row["user_locked"]) and guard.decision == "auto_apply":
+                    guard = GuardResult("pending_confirm", "手动重改建议，请确认是否采纳")
 
             if guard.decision == "noop":
                 # Text unchanged — still upgrade contextual furigana if valid for orig!
@@ -500,7 +719,7 @@ class SessionStorage:
                 conn.execute(
                     """
                     UPDATE segments
-                    SET raw_text = ?, refined_candidate = ?, refined_ruby_candidate = ?,
+                    SET raw_text = COALESCE(raw_text, ?), refined_candidate = ?, refined_ruby_candidate = ?,
                         refine_reason = ?, status = 'refine_conflict'
                     WHERE id = ?
                     """,
@@ -515,7 +734,7 @@ class SessionStorage:
                 conn.execute(
                     """
                     UPDATE segments
-                    SET raw_text = ?, text = ?, ruby_text = ?, refined_candidate = NULL,
+                    SET raw_text = COALESCE(raw_text, ?), text = ?, ruby_text = ?, refined_candidate = NULL,
                         refined_ruby_candidate = NULL, refine_reason = ?,
                         version = COALESCE(version, 1) + 1, status = 'refined'
                     WHERE id = ?
@@ -525,7 +744,7 @@ class SessionStorage:
             updated = conn.execute("SELECT * FROM segments WHERE id = ?", (segment_id,)).fetchone()
             seg = dict(updated) if updated else None
         if seg and seg.get("status") == "refined":
-            self.sync_transcript_md()
+            self.schedule_sync_transcript_md()
         return seg
 
     def resolve_segment_refinement(
@@ -548,7 +767,7 @@ class SessionStorage:
                 conn.execute(
                     """
                     UPDATE segments
-                    SET text = ?, ruby_text = ?, refined_candidate = NULL,
+                    SET text = ?, ruby_text = ?, edited_text = NULL, refined_candidate = NULL,
                         refined_ruby_candidate = NULL, refine_reason = NULL,
                         version = COALESCE(version, 1) + 1, status = 'refined', user_locked = 1
                     WHERE id = ?
@@ -582,7 +801,7 @@ class SessionStorage:
             updated = conn.execute("SELECT * FROM segments WHERE id = ?", (segment_id,)).fetchone()
             seg = dict(updated) if updated else None
         if seg:
-            self.sync_transcript_md()
+            self.schedule_sync_transcript_md()
         return seg
 
     def get_proofread_counts(self) -> dict[str, int]:
@@ -590,6 +809,205 @@ class SessionStorage:
             auto_n = conn.execute("SELECT COUNT(*) FROM segments WHERE status = 'refined'").fetchone()[0]
             pend_n = conn.execute("SELECT COUNT(*) FROM segments WHERE status = 'refine_conflict'").fetchone()[0]
             return {"auto_applied": int(auto_n), "pending_confirm": int(pend_n)}
+
+    def get_segment(self, segment_id: int) -> Optional[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM segments WHERE id = ?", (segment_id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _join_sentence_texts(prev_text: str, cur_text: str) -> str:
+        a = (prev_text or "").strip()
+        b = (cur_text or "").strip()
+        if not a:
+            return b
+        if not b:
+            return a
+        # Convert an awkward mid-thought period (e.g. "...的时候呢。") into a comma when joining
+        if re.search(
+            r"(的时候呢|的时候|时候呢|的话呢|的话|当中|里面|来说|就是|比如|例如|但是|可是|而且|并且|因为|如果|虽然|或者|呢|啊|的|叫|像|设)。$",
+            a,
+        ):
+            a = a[:-1] + "，"
+        elif a.endswith("。") and len(a) <= 18 and not b[0] in ("「", "『", "“"):
+            a = a[:-1] + "，"
+        return (a + b).strip()
+
+    def merge_segments(
+        self,
+        prev_id: int,
+        cur_id: int,
+        *,
+        merged_text: Optional[str] = None,
+        merged_ruby: Optional[str] = None,
+        is_manual: bool = False,
+        furigana_fn: Optional[Callable[[str], str]] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Merge two adjacent text segments into `prev_id`, extending timestamps and migrating lookups."""
+        if prev_id == cur_id:
+            return None
+        with self._lock, self._connect() as conn:
+            prev_row = conn.execute("SELECT * FROM segments WHERE id = ?", (prev_id,)).fetchone()
+            cur_row = conn.execute("SELECT * FROM segments WHERE id = ?", (cur_id,)).fetchone()
+            if not prev_row or not cur_row:
+                return None
+            if prev_row["image_relpath"] or cur_row["image_relpath"]:
+                return None
+
+            prev_txt = (prev_row["edited_text"] or prev_row["text"] or "").strip()
+            cur_txt = (cur_row["edited_text"] or cur_row["text"] or "").strip()
+            final_txt = (merged_text or "").strip() or self._join_sentence_texts(prev_txt, cur_txt)
+            raw_joined = ((prev_row["raw_text"] or prev_row["text"] or "").strip() + (cur_row["raw_text"] or cur_row["text"] or "").strip()).strip()
+
+            valid_ruby = merged_ruby if (merged_ruby and is_valid_ruby_for_plain(merged_ruby, final_txt)) else None
+            if not valid_ruby and furigana_fn:
+                valid_ruby = furigana_fn(final_txt)
+
+            new_end_sample = max(int(prev_row["end_sample"]), int(cur_row["end_sample"]))
+            new_end_sec = max(float(prev_row["end_sec"]), float(cur_row["end_sec"]))
+            new_edited = final_txt if (is_manual or prev_row["edited_text"] or cur_row["edited_text"]) else None
+            new_status = "final" if is_manual else ("refined" if prev_row["status"] == "refined" or cur_row["status"] == "refined" else prev_row["status"])
+
+            conn.execute(
+                """
+                UPDATE segments
+                SET end_sample = ?, end_sec = ?, text = ?, raw_text = ?, ruby_text = ?,
+                    edited_text = ?, refined_candidate = NULL, refined_ruby_candidate = NULL,
+                    refine_reason = NULL, user_locked = CASE WHEN ? THEN 1 ELSE COALESCE(user_locked, 0) END,
+                    version = COALESCE(version, 1) + 1, status = ?
+                WHERE id = ?
+                """,
+                (
+                    new_end_sample,
+                    new_end_sec,
+                    final_txt,
+                    raw_joined,
+                    valid_ruby,
+                    new_edited,
+                    1 if is_manual else 0,
+                    new_status,
+                    prev_id,
+                ),
+            )
+            # Migrate any lookups pointing to removed cur_id so references stay intact
+            conn.execute("UPDATE lookups SET segment_id = ? WHERE segment_id = ?", (prev_id, cur_id))
+            conn.execute("DELETE FROM segments WHERE id = ?", (cur_id,))
+            updated = conn.execute("SELECT * FROM segments WHERE id = ?", (prev_id,)).fetchone()
+            kept = dict(updated) if updated else None
+        if kept:
+            self.schedule_sync_transcript_md()
+        return kept
+
+    def split_segment(
+        self,
+        segment_id: int,
+        *,
+        split_index: Optional[int] = None,
+        explicit_parts: Optional[list[str]] = None,
+        is_manual: bool = False,
+        furigana_fn: Optional[Callable[[str], str]] = None,
+    ) -> Optional[list[dict[str, Any]]]:
+        """Split one text segment into 2+ natural sentences with proportional timestamps."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM segments WHERE id = ?", (segment_id,)).fetchone()
+            if not row or row["image_relpath"]:
+                return None
+            cur_txt = (row["edited_text"] or row["text"] or "").strip()
+            if len(cur_txt) < 2:
+                return None
+
+            parts: list[str] = []
+            if explicit_parts and len(explicit_parts) >= 2:
+                parts = [p.strip() for p in explicit_parts if p and p.strip()]
+            elif split_index is not None:
+                idx = int(split_index)
+                if idx <= 0 or idx >= len(cur_txt):
+                    return None
+                left = cur_txt[:idx].strip()
+                right = cur_txt[idx:].strip()
+                if left and right:
+                    parts = [left, right]
+            if len(parts) < 2:
+                return None
+
+            s_start = int(row["start_sample"])
+            s_end = max(s_start + len(parts), int(row["end_sample"]))
+            t_start = float(row["start_sec"])
+            t_end = max(t_start + 0.1, float(row["end_sec"]))
+            total_chars = sum(max(1, len(p)) for p in parts)
+            span_s = s_end - s_start
+            span_t = t_end - t_start
+
+            created_rows: list[dict[str, Any]] = []
+            acc = 0
+            now = time.time()
+            for i, part_txt in enumerate(parts):
+                p_s0 = s_start + int(span_s * (acc / total_chars))
+                p_t0 = t_start + span_t * (acc / total_chars)
+                acc += max(1, len(part_txt))
+                p_s1 = s_end if i == len(parts) - 1 else max(p_s0 + 1, s_start + int(span_s * (acc / total_chars)))
+                p_t1 = t_end if i == len(parts) - 1 else max(p_t0 + 0.05, t_start + span_t * (acc / total_chars))
+                # Ensure strictly monotonic start_sample across split pieces so ORDER BY start_sample ASC keeps exact order
+                if i > 0 and p_s0 <= int(created_rows[-1]["start_sample"]):
+                    p_s0 = int(created_rows[-1]["start_sample"]) + 1
+                    p_s1 = max(p_s1, p_s0 + 1)
+
+                ruby = furigana_fn(part_txt) if furigana_fn else None
+                valid_ruby = ruby if (ruby and is_valid_ruby_for_plain(ruby, part_txt)) else None
+                edited_val = part_txt if (is_manual or row["edited_text"]) else None
+
+                if i == 0:
+                    conn.execute(
+                        """
+                        UPDATE segments
+                        SET end_sample = ?, end_sec = ?, text = ?, raw_text = ?, ruby_text = ?,
+                            edited_text = ?, refined_candidate = NULL, refined_ruby_candidate = NULL,
+                            refine_reason = NULL, user_locked = CASE WHEN ? THEN 1 ELSE COALESCE(user_locked, 0) END,
+                            version = COALESCE(version, 1) + 1, status = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            p_s1,
+                            p_t1,
+                            part_txt,
+                            part_txt,
+                            valid_ruby,
+                            edited_val,
+                            1 if is_manual else 0,
+                            "final" if is_manual else row["status"],
+                            segment_id,
+                        ),
+                    )
+                    r0 = conn.execute("SELECT * FROM segments WHERE id = ?", (segment_id,)).fetchone()
+                    created_rows.append(dict(r0))
+                else:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO segments (
+                            start_sample, end_sample, start_sec, end_sec, text, raw_text, ruby_text,
+                            edited_text, image_relpath, user_locked, version, status, engine, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?)
+                        """,
+                        (
+                            p_s0,
+                            p_s1,
+                            p_t0,
+                            p_t1,
+                            part_txt,
+                            part_txt,
+                            valid_ruby,
+                            edited_val,
+                            1 if is_manual else 0,
+                            "final" if is_manual else row["status"],
+                            row["engine"],
+                            now,
+                        ),
+                    )
+                    rn = conn.execute("SELECT * FROM segments WHERE id = ?", (cur.lastrowid,)).fetchone()
+                    created_rows.append(dict(rn))
+        self.schedule_sync_transcript_md()
+        return created_rows
 
     def get_handout(self) -> dict[str, Any]:
         text = ""
@@ -707,26 +1125,62 @@ class SessionStorage:
 
         return ctx_before, ctx_after
 
+    def schedule_sync_transcript_md(self, delay_sec: float = 2.5) -> None:
+        """Debounced Markdown mirror sync: instant for small sessions, 2.5s coalesced for long 4-hour lectures."""
+        if self.get_segment_count() <= 80:
+            self.sync_transcript_md()
+            return
+        with self._export_lock:
+            if self._export_timer is not None and self._export_timer.is_alive():
+                return
+
+            def _run() -> None:
+                try:
+                    self.sync_transcript_md()
+                except Exception:
+                    log.exception("debounced transcript.md export failed")
+
+            t = threading.Timer(delay_sec, _run)
+            t.daemon = True
+            self._export_timer = t
+            t.start()
+
     def sync_transcript_md(self) -> None:
+        with self._export_lock:
+            if self._export_timer is not None:
+                self._export_timer.cancel()
+                self._export_timer = None
         segs = self.get_segments()
-        adopted_lines = ["# 日语课堂实时逐字稿（当前采用版）\n"]
-        raw_lines = ["# 日语课堂原始逐字稿（本地识别原文留底）\n"]
+        events = self.list_events()
+        timeline: list[tuple[float, int, str, str]] = []
         for s in segs:
             txt = (s.get("edited_text") or s.get("text") or "").strip()
             raw_txt = (s.get("raw_text") or s.get("text") or "").strip()
             img_rel = s.get("image_relpath")
-            if img_rel:
-                ts = format_ts(s["start_sec"])
-                adopted_lines.append(f"- `{ts}` 📷 **板书/PPT 截图**：{txt or '（已附原图）'}")
-                adopted_lines.append(f"  ![板书 {ts}]({img_rel})")
-                raw_lines.append(f"- `{ts}` 📷 **板书/PPT 截图**：{raw_txt or '（已附原图）'}")
-                continue
             ts = format_ts(s["start_sec"])
+            if img_rel:
+                a_line = f"- `{ts}` 📷 **板书/PPT 截图**：{txt or '（已附原图）'}\n  ![板书 {ts}]({img_rel})"
+                r_line = f"- `{ts}` 📷 **板书/PPT 截图**：{raw_txt or '（已附原图）'}"
+                timeline.append((float(s["start_sec"]), 0, a_line, r_line))
+                continue
             tag = " *(补转)*" if s.get("status") == "backfilled" else ""
-            if txt:
-                adopted_lines.append(f"- `{ts}` {txt}{tag}")
-            if raw_txt:
-                raw_lines.append(f"- `{ts}` {raw_txt}{tag}")
+            a_line = f"- `{ts}` {txt}{tag}" if txt else ""
+            r_line = f"- `{ts}` {raw_txt}{tag}" if raw_txt else ""
+            if a_line or r_line:
+                timeline.append((float(s["start_sec"]), 0, a_line, r_line))
+        for ev in events:
+            ts = format_ts(ev["at_sec"])
+            line = f"- `{ts}` —— {ev['text']} ——"
+            timeline.append((float(ev["at_sec"]), 1, line, line))
+        timeline.sort(key=lambda x: (x[0], x[1]))
+
+        adopted_lines = ["# 日语课堂实时逐字稿（当前采用版）\n"]
+        raw_lines = ["# 日语课堂原始逐字稿（本地识别原文留底）\n"]
+        for _, _, a_line, r_line in timeline:
+            if a_line:
+                adopted_lines.append(a_line)
+            if r_line:
+                raw_lines.append(r_line)
         tmp = self.transcript_md_path.with_suffix(".md.tmp")
         tmp.write_text("\n".join(adopted_lines) + "\n", encoding="utf-8")
         os.replace(tmp, self.transcript_md_path)

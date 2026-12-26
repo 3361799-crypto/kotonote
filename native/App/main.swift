@@ -259,12 +259,7 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
             return bundleRes
         }
         // Fallback to parent of build/KotoNote.app
-        let appURL = Bundle.main.bundleURL
-        let parent = appURL.deletingLastPathComponent().deletingLastPathComponent().path
-        if FileManager.default.fileExists(atPath: parent + "/backend") {
-            return parent
-        }
-        return parent
+        return Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().path
     }
 
     private func startBackendAndLoadUI() {
@@ -418,6 +413,7 @@ final class KotoNoteAppDelegate: NSObject, NSApplicationDelegate, WKScriptMessag
         }
         lastHealthy = now
         restartFailures = 0
+        if !pageLoaded { pollHealthAndOpen(attempt: 0) }  // replaces the error page after a slow start
         if health["recording"] as? Bool == true { askForNotificationsOnce() }
         let problem = health["recorder_problem"] as? String ?? ""
         if problem != recorderProblem {

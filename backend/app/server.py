@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -215,6 +215,8 @@ class StartSessionReq(BaseModel):
     title: Optional[str] = None
     lesson_num: Optional[int] = None
     topic: str = ""
+    capture_source: Optional[str] = None
+    capture_app_bundle: Optional[str] = None
     simulate_wav: Optional[str] = None
     simulate_speed: float = 1.0
 
@@ -271,7 +273,15 @@ class HandoutTermsReq(BaseModel):
 
 
 class RefineActionReq(BaseModel):
-    action: str  # accept | revert
+    action: str  # accept | dismiss | revert
+
+
+class SplitSegmentReq(BaseModel):
+    split_index: int
+
+
+class ReproofreadReq(BaseModel):
+    hint: str = ""
 
 
 class HandoutImageB64Req(BaseModel):
@@ -375,6 +385,19 @@ async def bootstrap(role: str = Depends(verify_token)) -> dict[str, Any]:
     }
 
 
+@app.get("/api/audio/apps", dependencies=[Depends(verify_mac_only)])
+async def get_audio_apps() -> dict[str, Any]:
+    return {"apps": manager.list_audio_apps()}
+
+
+@app.get("/api/usage/quota", dependencies=[Depends(verify_mac_only)])
+async def get_usage_quota(
+    session_id: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
+) -> dict[str, Any]:
+    return await manager.get_usage_and_quota(session_id=session_id, force_refresh=refresh)
+
+
 @app.get("/api/settings", dependencies=[Depends(verify_mac_only)])
 async def get_settings() -> dict[str, Any]:
     cur = settings_store.current
@@ -383,6 +406,7 @@ async def get_settings() -> dict[str, Any]:
         "settings": cur.to_dict(),
         "keychain": settings_store.keychain.status_map(),
         "devices": manager.list_audio_devices(),
+        "audio_apps": manager.list_audio_apps(),
         "cost": estimate_cost_info(cur),
         "google_drive_detected": str(gd) if gd else "",
     }
@@ -403,11 +427,17 @@ async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
         if not ok:
             raise HTTPException(status_code=400, detail=f"无法切换到 {target_provider}：{msg}（已保留原转写服务）")
 
+    prev_pr_model = settings_store.current.asr.proofread_model
+    prev_pr_effort = settings_store.current.asr.proofread_effort
     cur = settings_store.update(patch)
     if cur.asr.local_model != prev_model:
         # Loading the new model finishes the open window with the old one, so no text is lost
         manager.clear_model_override()
         asyncio.create_task(manager.warmup_asr())
+    if cur.asr.enable_realtime_proofread and (
+        cur.asr.proofread_model != prev_pr_model or cur.asr.proofread_effort != prev_pr_effort
+    ):
+        asyncio.create_task(manager.llm.warmup_proofread(cur))
 
     return {
         "settings": cur.to_dict(),
@@ -441,10 +471,14 @@ async def warmup_asr() -> dict[str, Any]:
 
 @app.get("/api/session/next-suggestion", dependencies=[Depends(verify_mac_only)])
 async def next_lesson_suggestion() -> dict[str, Any]:
-    gd = detect_google_drive_archive_dir(settings_store.current.google_drive_dir)
+    cur = settings_store.current
+    gd = detect_google_drive_archive_dir(cur.google_drive_dir)
     return {
         **manager.suggest_next_lesson(),
         "google_drive_dir": str(gd) if gd else "",
+        "capture_source": cur.asr.capture_source,
+        "capture_app_bundle": cur.asr.capture_app_bundle,
+        "audio_apps": manager.list_audio_apps(),
     }
 
 
@@ -455,6 +489,8 @@ async def start_session(req: StartSessionReq) -> dict[str, Any]:
             title=req.title,
             lesson_num=req.lesson_num,
             topic=req.topic,
+            capture_source=req.capture_source,
+            capture_app_bundle=req.capture_app_bundle,
             simulate_wav=req.simulate_wav,
             simulate_speed=req.simulate_speed,
         )
@@ -489,12 +525,14 @@ async def get_session_detail(session_id: str) -> dict[str, Any]:
         "session": meta,
         "is_active_recording": manager.is_recording and manager.active_session_id == session_id,
         "segments": storage.get_segments(),
+        "events": storage.list_events(),
         "draft": storage.get_draft(),
         "lookups": storage.list_lookups(),
         "summaries": storage.list_summaries(),
         "gaps": storage.list_gaps(),
         "handout": storage.get_handout(),
         "proofread": manager.current_proofread_payload(session_id),
+        "ai_usage": storage.get_ai_usage_summary(),
     }
 
 
@@ -564,6 +602,42 @@ async def refine_action_segment(session_id: str, segment_id: int, req: RefineAct
     return updated
 
 
+@app.post("/api/sessions/{session_id}/segments/{segment_id}/merge-prev", dependencies=[Depends(verify_token)])
+async def merge_segment_prev(session_id: str, segment_id: int) -> dict[str, Any]:
+    try:
+        return await manager.merge_segment_with_prev(session_id, segment_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/sessions/{session_id}/segments/{segment_id}/split", dependencies=[Depends(verify_token)])
+async def split_segment_endpoint(session_id: str, segment_id: int, req: SplitSegmentReq) -> dict[str, Any]:
+    try:
+        return await manager.split_segment_manual(session_id, segment_id, req.split_index)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/sessions/{session_id}/segments/{segment_id}/reproofread", dependencies=[Depends(verify_token)])
+async def reproofread_segment_endpoint(
+    session_id: str, segment_id: int, req: Optional[ReproofreadReq] = None
+) -> dict[str, Any]:
+    try:
+        return await manager.reproofread_segment(
+            session_id, segment_id, hint=(req.hint if req else "")
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/sessions/{session_id}/proofread-pending", dependencies=[Depends(verify_token)])
 async def proofread_pending(session_id: str) -> dict[str, Any]:
     try:
@@ -602,6 +676,102 @@ async def get_board_snapshot(session_id: str, filename: str):
     if not path.exists() or not path.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
     return FileResponse(str(path))
+
+
+@app.api_route("/api/sessions/{session_id}/audio/stream", methods=["GET", "HEAD"], dependencies=[Depends(verify_mac_only)])
+async def audio_stream(
+    session_id: str,
+    request: Request,
+    range_header: Optional[str] = Header(default=None, alias="range"),
+) -> Response:
+    """Full-session virtual WAV stream with HTTP 206 Range seeking over rolling 10-minute WAV parts."""
+    try:
+        _, _, audio = manager.open_storage(session_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    total_bytes, total_samples, _ = audio.stream_wav_metadata()
+    if total_samples <= 0:
+        raise HTTPException(status_code=404, detail="本节课暂无本地录音文件")
+
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+    }
+
+    if request.method == "HEAD":
+        return Response(
+            content=b"",
+            media_type="audio/wav",
+            headers={**base_headers, "Content-Length": str(total_bytes)},
+        )
+
+    if range_header and range_header.strip().lower().startswith("bytes="):
+        spec = range_header.strip()[6:].split(",")[0].strip()
+        start_s, _, end_s = spec.partition("-")
+        try:
+            if not start_s:
+                # Suffix range: bytes=-N
+                suffix = int(end_s)
+                if suffix <= 0:
+                    raise ValueError()
+                byte_start = max(0, total_bytes - suffix)
+                byte_end = total_bytes - 1
+            else:
+                byte_start = int(start_s)
+                if end_s:
+                    byte_end = min(total_bytes - 1, int(end_s))
+                else:
+                    # Open-ended range: cap chunk to 4 MB (~2 min of 16kHz PCM) for instant scrubbing
+                    byte_end = min(total_bytes - 1, byte_start + 4 * 1024 * 1024 - 1)
+        except ValueError:
+            raise HTTPException(status_code=416, detail="Invalid Range header")
+
+        if byte_start < 0 or byte_start >= total_bytes or byte_end < byte_start:
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{total_bytes}"},
+            )
+
+        content_len = byte_end - byte_start + 1
+        headers = {
+            **base_headers,
+            "Content-Range": f"bytes {byte_start}-{byte_end}/{total_bytes}",
+            "Content-Length": str(content_len),
+        }
+
+        if content_len <= 1024 * 1024:
+            data = audio.read_virtual_wav_bytes(byte_start, byte_end)
+            return Response(content=data, status_code=206, media_type="audio/wav", headers=headers)
+
+        def _range_gen():
+            pos = byte_start
+            step = 256 * 1024
+            while pos <= byte_end:
+                end_i = min(byte_end, pos + step - 1)
+                chunk = audio.read_virtual_wav_bytes(pos, end_i)
+                if not chunk:
+                    break
+                yield chunk
+                pos = end_i + 1
+
+        return StreamingResponse(_range_gen(), status_code=206, media_type="audio/wav", headers=headers)
+
+    def _full_gen():
+        pos = 0
+        step = 256 * 1024
+        while pos < total_bytes:
+            end_i = min(total_bytes - 1, pos + step - 1)
+            chunk = audio.read_virtual_wav_bytes(pos, end_i)
+            if not chunk:
+                break
+            yield chunk
+            pos = end_i + 1
+
+    return StreamingResponse(
+        _full_gen(),
+        media_type="audio/wav",
+        headers={**base_headers, "Content-Length": str(total_bytes)},
+    )
 
 
 @app.get("/api/sessions/{session_id}/audio/clip", dependencies=[Depends(verify_mac_only)])
@@ -691,6 +861,16 @@ async def rename_session(session_id: str, req: RenameSessionReq) -> dict[str, An
         return {"session": meta}
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.delete("/api/sessions/{session_id}", dependencies=[Depends(verify_mac_only)])
+async def delete_session(session_id: str) -> dict[str, Any]:
+    try:
+        return await manager.delete_session(session_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/sessions/{session_id}/archive-gdrive", dependencies=[Depends(verify_mac_only)])

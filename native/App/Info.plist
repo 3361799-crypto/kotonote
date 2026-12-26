@@ -28,6 +28,8 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>KotoNote 需要访问麦克风以录制日语课程音频并在本机实时转写为文字。</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>KotoNote 需要系统音频录制权限以直接内录网课、会议或视频声音并在本机实时转写为文字。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

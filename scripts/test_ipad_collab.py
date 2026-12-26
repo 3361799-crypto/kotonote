@@ -169,9 +169,10 @@ def test_desktop_lan_qr_and_ocr() -> None:
     qr_b64 = srv._generate_qr_base64(f"http://{ips[0]}:18765/?token=abc&mode=ipad")
     assert len(qr_b64) > 200, "Failed to generate QR base64 via server helper"
 
-    # Real Vision OCR via add_board_snapshot on user's Japanese textbook slide
-    slide = Path("/Users/yukio/.gemini/antigravity/brain/b6fe7efa-79b2-4a54-8ada-4e5178ddef2b/.user_uploaded/media_1797874589614_a635a232.jpg")
-    if slide.exists():
+    # Optional real Vision OCR via add_board_snapshot on a local Japanese textbook slide
+    slide_env = os.environ.get("KOTONOTE_TEST_SLIDE", "").strip()
+    slide = Path(slide_env) if slide_env else None
+    if slide and slide.exists():
         srv.manager.ocr_bin = ROOT / "build" / "KotoNote.app" / "Contents" / "Helpers" / "kotonote-ocr"
         meta = srv.index_db.create_session(title="OCR板书测试")
         res = asyncio.run(srv.manager.add_board_snapshot(meta["id"], slide.read_bytes(), suffix=".jpg"))

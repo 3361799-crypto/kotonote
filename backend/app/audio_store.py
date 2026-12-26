@@ -120,6 +120,67 @@ class AudioStore:
             wf.writeframes(pcm.tobytes())
         return buf.getvalue()
 
+    @staticmethod
+    def build_wav_header(total_samples: int, sample_rate: int = 16000) -> bytes:
+        """Build a standard 44-byte RIFF/WAVE header for 16-bit mono PCM."""
+        data_bytes = min(0xFFFFFFFF - 36, max(0, int(total_samples)) * 2)
+        byte_rate = sample_rate * 2
+        return struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + data_bytes,
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,  # PCM
+            1,  # mono
+            sample_rate,
+            byte_rate,
+            2,  # block align
+            16,  # bits per sample
+            b"data",
+            data_bytes,
+        )
+
+    def stream_wav_metadata(self) -> tuple[int, int, int]:
+        """Return (total_wav_bytes, total_samples, sample_rate) for virtual full-session WAV streaming."""
+        m = self.read_manifest()
+        if not m:
+            return (WAV_HEADER_BYTES, 0, 16000)
+        sr = int(m.get("sample_rate", 16000))
+        total_samples = max(0, int(m.get("total_samples", 0)))
+        return (WAV_HEADER_BYTES + total_samples * 2, total_samples, sr)
+
+    def read_virtual_wav_bytes(self, byte_start: int, byte_end_inclusive: int) -> bytes:
+        """Read an arbitrary byte range [byte_start, byte_end_inclusive] of the full virtual WAV in O(1)."""
+        total_bytes, total_samples, sr = self.stream_wav_metadata()
+        if byte_start < 0 or byte_start >= total_bytes:
+            return b""
+        end_inc = min(total_bytes - 1, byte_end_inclusive)
+        if end_inc < byte_start:
+            return b""
+
+        chunks: list[bytes] = []
+        pos = byte_start
+        if pos < WAV_HEADER_BYTES:
+            header = self.build_wav_header(total_samples, sr)
+            hdr_end = min(WAV_HEADER_BYTES - 1, end_inc)
+            chunks.append(header[pos : hdr_end + 1])
+            pos = hdr_end + 1
+
+        if pos <= end_inc:
+            pcm_byte_start = pos - WAV_HEADER_BYTES
+            pcm_byte_end_excl = (end_inc - WAV_HEADER_BYTES) + 1
+            sample_start = pcm_byte_start // 2
+            sample_end = (pcm_byte_end_excl + 1) // 2
+            pcm = self.read_int16_range(sample_start, sample_end)
+            raw_pcm = pcm.tobytes()
+            lead_trim = pcm_byte_start - sample_start * 2
+            want_len = pcm_byte_end_excl - pcm_byte_start
+            chunks.append(raw_pcm[lead_trim : lead_trim + want_len])
+
+        return b"".join(chunks)
+
     def export_merged_audio(self) -> list[Path]:
         """Merge parts into a single WAV if <= 3.5 GB (4h @ 16kHz is ~460 MB), else per-hour WAVs."""
         m = self.read_manifest()

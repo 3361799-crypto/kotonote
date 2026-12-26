@@ -100,6 +100,8 @@ class SessionManager:
         self._active_session_id: Optional[str] = None
         self._active_storage: Optional[SessionStorage] = None
         self._active_audio: Optional[AudioStore] = None
+        self._storage_cache: dict[str, SessionStorage] = {}
+        self._session_quota_baselines: dict[str, dict[str, float]] = {}
         self._staged_handout_text: str = ""
         self._staged_handout_terms: list[str] = []
         # Batch real-time proofread & contextual furigana state (Antigravity CLI)
@@ -111,6 +113,7 @@ class SessionManager:
         self._proofread_paused_reason: str = ""
         self._proofread_skip_agy: bool = False
         self._refine_sem = asyncio.Semaphore(1)
+        self._reproofread_sem = asyncio.Semaphore(2)
         self._refine_pending: int = 0
         self._refine_fail_streak: int = 0
         self._refine_circuit_until: float = 0.0
@@ -123,9 +126,12 @@ class SessionManager:
         self._consecutive_asr_failures: int = 0
         self._lag_over_limit_count: int = 0
         self._silence_alert_sent: bool = False
+        self._zero_alert_sent: bool = False
         self._low_rms_since: Optional[float] = None
         self._last_disk_alert_ts: float = 0.0
         self._asr_engine_label: str = "本地 Qwen3 1.7B"
+        self._active_capture_source: str = settings_store.current.asr.capture_source
+        self._active_capture_app: str = settings_store.current.asr.capture_app_bundle
         self._stopping: bool = False
         # Audio before this is committed or recorded as a gap, except for the half sentence in _held_tail
         self._open_start_sample: int = 0
@@ -229,6 +235,22 @@ class SessionManager:
             pass
         return []
 
+    def list_audio_apps(self) -> list[dict[str, Any]]:
+        if not self.recorder_bin.exists():
+            return []
+        try:
+            proc = subprocess.run(
+                [str(self.recorder_bin), "--list-audio-apps"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return json.loads(proc.stdout.strip())
+        except Exception:
+            pass
+        return []
+
     async def warmup_asr(self) -> dict[str, Any]:
         cfg = self.settings_store.current.asr
         if cfg.provider == "local_qwen3":
@@ -249,6 +271,9 @@ class SessionManager:
             self._proofread_task = asyncio.create_task(self._proofread_worker_loop())
         if self._recovery_task is None or self._recovery_task.done():
             self._recovery_task = asyncio.create_task(self._recover_after_restart())
+        # Pre-warm persistent agy proofread session so first live batch has zero cold-start delay
+        if self.settings_store.current.asr.enable_realtime_proofread:
+            asyncio.create_task(self.llm.warmup_proofread(self.settings_store.current))
         # Pre-warm local Qwen3-ASR in background at startup
         if self.settings_store.current.asr.provider == "local_qwen3":
             asyncio.create_task(self.warmup_asr())
@@ -269,7 +294,102 @@ class SessionManager:
         if not meta:
             raise KeyError(f"课程不存在：{session_id}")
         sdir = Path(meta["dir_path"])
-        return meta, SessionStorage(sdir), AudioStore(sdir)
+        storage = self._storage_cache.get(session_id)
+        if storage is None or storage.session_dir != sdir:
+            storage = SessionStorage(sdir)
+            self._storage_cache[session_id] = storage
+            if len(self._storage_cache) > 16:
+                for old_sid in list(self._storage_cache.keys()):
+                    if old_sid != session_id and old_sid != self._active_session_id:
+                        self._storage_cache.pop(old_sid, None)
+                        break
+        return meta, storage, AudioStore(sdir)
+
+    async def record_session_event(
+        self, session_id: Optional[str], kind: str, text: str, *, at_sec: Optional[float] = None
+    ) -> Optional[dict[str, Any]]:
+        sid = session_id or self._active_session_id
+        if not sid:
+            return None
+        try:
+            _, storage, audio = self.open_storage(sid)
+            sec = float(at_sec) if at_sec is not None else (audio.total_samples() / float(SAMPLE_RATE))
+            ev = storage.add_event(sec, kind, text)
+            await self.broadcast({"type": "session_event", "session_id": sid, "event": ev})
+            return ev
+        except Exception:
+            return None
+
+    def _make_usage_callback(self, session_id: str, storage: SessionStorage, task: str):
+        def _cb(u: dict[str, Any]) -> None:
+            try:
+                summary = storage.record_ai_usage(
+                    task=task,
+                    provider=str(u.get("provider") or "agy"),
+                    model=str(u.get("model") or ""),
+                    input_tokens=int(u.get("input_tokens") or 0),
+                    output_tokens=int(u.get("output_tokens") or 0),
+                    thinking_tokens=int(u.get("thinking_tokens") or 0),
+                    cache_read_tokens=int(u.get("cache_read_tokens") or 0),
+                    total_tokens=int(u.get("total_tokens") or 0),
+                    duration_sec=float(u.get("duration_sec") or 0.0),
+                )
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(
+                        self.broadcast({"type": "ai_usage", "session_id": session_id, "usage": summary})
+                    )
+                except RuntimeError:
+                    pass
+            except Exception:
+                log.exception("failed to record ai usage")
+        return _cb
+
+    async def _capture_quota_baseline(self, session_id: str) -> None:
+        try:
+            q = await self.llm.fetch_agy_quota(self.settings_store.current.agy_path, force_refresh=True)
+            if q.get("ok"):
+                base: dict[str, float] = {}
+                for g in q.get("groups") or []:
+                    for b in g.get("buckets") or []:
+                        if b.get("id"):
+                            base[str(b["id"])] = float(b.get("remaining_pct") or 0.0)
+                if base:
+                    self._session_quota_baselines[session_id] = base
+        except Exception:
+            pass
+
+    async def get_usage_and_quota(
+        self, session_id: Optional[str] = None, *, force_refresh: bool = False
+    ) -> dict[str, Any]:
+        sid = session_id or self._active_session_id
+        session_usage: Optional[dict[str, Any]] = None
+        if sid:
+            try:
+                _, storage, _ = self.open_storage(sid)
+                session_usage = storage.get_ai_usage_summary()
+            except Exception:
+                session_usage = None
+        quota = await self.llm.fetch_agy_quota(
+            self.settings_store.current.agy_path, force_refresh=force_refresh
+        )
+        baseline = self._session_quota_baselines.get(sid or "", {})
+        deltas: dict[str, float] = {}
+        if quota.get("ok") and baseline:
+            for g in quota.get("groups") or []:
+                for b in g.get("buckets") or []:
+                    bid = str(b.get("id") or "")
+                    if bid in baseline:
+                        # Positive consumed_pct means quota dropped since lesson start
+                        used_pct = round(baseline[bid] - float(b.get("remaining_pct") or 0.0), 2)
+                        if used_pct >= 0:
+                            deltas[bid] = used_pct
+        return {
+            "session_id": sid,
+            "ai_usage": session_usage,
+            "quota": quota,
+            "lesson_quota_deltas": deltas,
+        }
 
     async def start_recording(
         self,
@@ -277,6 +397,8 @@ class SessionManager:
         title: Optional[str] = None,
         lesson_num: Optional[int] = None,
         topic: str = "",
+        capture_source: Optional[str] = None,
+        capture_app_bundle: Optional[str] = None,
         simulate_wav: Optional[str] = None,
         simulate_speed: float = 1.0,
     ) -> dict[str, Any]:
@@ -284,9 +406,26 @@ class SessionManager:
             if self.is_recording:
                 return self.index_db.get_session(self._active_session_id)  # type: ignore
 
+            # Resolve capture source (persist user's choice from Start Lesson modal as default for next time)
+            cfg_asr = self.settings_store.current.asr
+            src = (capture_source or cfg_asr.capture_source or "mic").strip().lower()
+            if src not in ("mic", "system", "system_and_mic"):
+                src = "mic"
+            app_bundle = (
+                capture_app_bundle.strip()
+                if capture_app_bundle is not None
+                else (cfg_asr.capture_app_bundle or "").strip()
+            )
+            if not simulate_wav and (capture_source is not None or capture_app_bundle is not None):
+                self.settings_store.update(
+                    {"asr": {"capture_source": src, "capture_app_bundle": app_bundle}}
+                )
+
             meta = self.index_db.create_session(title=title, lesson_num=lesson_num, topic=topic)
             sdir = Path(meta["dir_path"])
             self._activate_session(meta, start_sample=0)
+            self._active_capture_source = src
+            self._active_capture_app = app_bundle if src != "mic" else ""
             assert self._active_storage is not None
 
             # Carry over any pre-loaded handout imported before pressing Start Class
@@ -301,8 +440,12 @@ class SessionManager:
             dev_uid = self.settings_store.current.asr.device_uid
             if simulate_wav:
                 args += ["--simulate-wav", simulate_wav, "--speed", str(simulate_speed)]
-            elif dev_uid:
-                args += ["--device-uid", dev_uid]
+            else:
+                args += ["--capture-source", src]
+                if src in ("mic", "system_and_mic") and dev_uid:
+                    args += ["--device-uid", dev_uid]
+                if src in ("system", "system_and_mic") and app_bundle:
+                    args += ["--app-bundle", app_bundle]
             try:
                 await self.recorder.start(meta["id"], sdir, args, simulated=bool(simulate_wav))
             except OSError as e:
@@ -310,6 +453,8 @@ class SessionManager:
                 self._active_session_id = self._active_storage = self._active_audio = None
                 raise RuntimeError(f"录音程序无法启动：{e}") from e
             self._asr_loop_task = asyncio.create_task(self._asr_processing_loop())
+        if not simulate_wav:
+            asyncio.create_task(self._capture_quota_baseline(meta["id"]))
         await self.broadcast({"type": "session_started", "session": meta})
         await self.broadcast(self.current_metrics_payload(), transient=True)
         return meta
@@ -319,7 +464,11 @@ class SessionManager:
     ) -> None:
         sdir = Path(meta["dir_path"])
         self._active_session_id = meta["id"]
-        self._active_storage = SessionStorage(sdir)
+        storage = self._storage_cache.get(meta["id"])
+        if storage is None or storage.session_dir != sdir:
+            storage = SessionStorage(sdir)
+            self._storage_cache[meta["id"]] = storage
+        self._active_storage = storage
         self._active_audio = AudioStore(sdir)
         self._finalized_session_id = None
         self._processed_sample = self._open_start_sample = start_sample
@@ -334,6 +483,7 @@ class SessionManager:
         self._model_override = ""
         self._low_rms_since = None
         self._silence_alert_sent = False
+        self._zero_alert_sent = False
         self._refine_fail_streak = 0
         self._refine_circuit_until = 0.0
         self._proofread_skip_agy = False
@@ -360,6 +510,10 @@ class SessionManager:
                 except Exception as e:
                     log.exception("could not finish the transcript")
                     await self.alert(f"录音已保存，但字幕收尾失败：{e}", critical=True)
+                try:
+                    storage.sync_transcript_md()
+                except Exception:
+                    pass
                 self.index_db.update_meta(
                     sid,
                     status="completed",
@@ -444,17 +598,29 @@ class SessionManager:
         storage = SessionStorage(Path(meta["dir_path"]))
         start, tail = storage.get_resume_point()
         self._activate_session(meta, start_sample=start, held_tail=tail)
+        # Recover active capture mode from saved recorder args
+        wargs = wish.get("args") or []
+        if "--capture-source" in wargs:
+            idx = wargs.index("--capture-source")
+            if idx + 1 < len(wargs):
+                self._active_capture_source = str(wargs[idx + 1])
+        if "--app-bundle" in wargs:
+            idx = wargs.index("--app-bundle")
+            if idx + 1 < len(wargs):
+                self._active_capture_app = str(wargs[idx + 1])
         handout = storage.get_handout()
         self._apply_handout_to_asr(handout["text"], handout["terms"])
         adopted = await self.recorder.resume(wish)
         self.index_db.update_meta(meta["id"], status="recording")
         self._asr_loop_task = asyncio.create_task(self._asr_processing_loop())
         await self.broadcast({"type": "session_started", "session": meta})
-        await self.alert(
+        msg = (
             "后台服务刚刚重启，录音一直在继续，字幕正在补齐。"
             if adopted
             else f"上次录课意外中断，已在原课程继续录音（中断约 {max(1, round(time.time() - last_saved))} 秒）。"
         )
+        await self.record_session_event(meta["id"], "resumed", msg)
+        await self.alert(msg)
         return True
 
     def _close_interrupted(self, meta: dict[str, Any]) -> None:
@@ -636,6 +802,55 @@ class SessionManager:
             "session": self.index_db.get_session(session_id),
         }
 
+    async def delete_session(self, session_id: str) -> dict[str, Any]:
+        meta = self.index_db.get_session(session_id)
+        if not meta:
+            raise KeyError(f"课程不存在：{session_id}")
+        sdir = Path(meta["dir_path"])
+        if (self.is_recording and self._active_session_id == session_id) or running_recorder_pid(sdir) is not None:
+            raise RuntimeError("该课程正在录制中，请先停止录课后再删除。")
+
+        # Remove any pending/deferred proofread items for this session
+        self._proofread_queue = [it for it in self._proofread_queue if it[0] != session_id]
+        self._proofread_deferred_ids.pop(session_id, None)
+        self._storage_cache.pop(session_id, None)
+
+        if self._active_session_id == session_id:
+            self._active_session_id = None
+            self._active_storage = None
+            self._active_audio = None
+
+        freed_bytes = 0
+        try:
+            if sdir.exists():
+                for p in sdir.rglob("*"):
+                    if p.is_file():
+                        try:
+                            freed_bytes += p.stat().st_size
+                        except OSError:
+                            pass
+        except Exception:
+            pass
+
+        self.index_db.delete_session(session_id)
+
+        # Only delete directories strictly inside sessions_root (never touch Google Drive archive!)
+        try:
+            root_resolved = self.index_db.sessions_root.resolve()
+            sdir_resolved = sdir.resolve()
+            if sdir_resolved.exists() and root_resolved in sdir_resolved.parents:
+                shutil.rmtree(str(sdir_resolved), ignore_errors=True)
+        except Exception:
+            pass
+
+        await self.broadcast({"type": "session_deleted", "session_id": session_id})
+        return {
+            "ok": True,
+            "deleted_id": session_id,
+            "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+            "cloud_archive_preserved": bool(meta.get("cloud_archive_path")),
+        }
+
     async def create_demo_session(self) -> dict[str, Any]:
         meta = self.index_db.create_session(title="示例日语课 · 授受动词精讲")
         storage = SessionStorage(Path(meta["dir_path"]))
@@ -668,11 +883,27 @@ class SessionManager:
         kind = ev.get("type")
         if kind == "progress":
             self._last_recorder_event = {**ev, "received_ts": time.time()}
-            await self._check_level(float(ev.get("rms", 0.0)))
+            await self._check_level(
+                float(ev.get("rms", 0.0)),
+                quiet_sec=float(ev.get("quiet_sec") or 0.0),
+                zero_signal_sec=float(ev.get("zero_signal_sec") or 0.0),
+            )
         elif kind == "error":
-            await self.alert(f"录音异常：{ev.get('message', '')}", critical=True)
+            msg = f"录音异常：{ev.get('message', '')}"
+            await self.record_session_event(self._active_session_id, "audio_gap", msg)
+            await self.alert(msg, critical=True)
         elif kind == "warn" and ev.get("code") == "mic_fallback":
-            await self.alert("所选麦克风已断开，已改用 Mac 内置麦克风继续录音；重新连接后会自动切回。", critical=True)
+            msg = "所选麦克风已断开，已改用 Mac 内置麦克风继续录音；重新连接后会自动切回。"
+            await self.record_session_event(self._active_session_id, "device", msg)
+            await self.alert(msg, critical=True)
+        elif kind == "warn" and ev.get("code") == "app_fallback":
+            msg = str(ev.get("message") or "所选应用暂无声音，已临时回退至全局系统内录。")
+            await self.record_session_event(self._active_session_id, "device", msg)
+            await self.alert(msg)
+        elif kind == "warn" and ev.get("code") == "buffer_overflow":
+            msg = str(ev.get("message") or "磁盘写入缓慢，环形缓冲丢弃了少量音频。")
+            await self.record_session_event(self._active_session_id, "audio_gap", msg)
+            await self.alert(msg, critical=True)
         elif kind == "awaiting_permission":
             await self.alert("请在系统弹窗中允许 KotoNote 使用麦克风，允许后才会开始录音。", critical=True)
 
@@ -686,16 +917,45 @@ class SessionManager:
             return self.recorder.manifest or ev
         return ev or self.recorder.manifest
 
-    async def _check_level(self, rms: float) -> None:
+    async def _check_level(
+        self, rms: float, *, quiet_sec: float = 0.0, zero_signal_sec: float = 0.0
+    ) -> None:
         now = time.time()
-        if rms >= 0.0008:
+        # 1. Pure digital zeros (peak == 0): rapid 8s alert specifically pointing to permission / mute
+        if zero_signal_sec < 1.0:
+            self._zero_alert_sent = False
+        elif zero_signal_sec >= 8.0 and not self._zero_alert_sent:
+            self._zero_alert_sent = True
+            self._silence_alert_sent = True
+            if self._active_capture_source == "system":
+                await self.alert(
+                    "收到纯零静音（无音频流）：请确认网课/视频正在播放，并检查「系统设置 → 隐私与安全性 → 录屏与系统录音 → 仅系统音频录制」已打开 KotoNote。",
+                    critical=True,
+                )
+            elif self._active_capture_source == "system_and_mic":
+                await self.alert(
+                    "混录收到纯零静音：请确认麦克风及「系统设置 → 隐私与安全性 → 录屏与系统录音 → 仅系统音频录制」均已允许 KotoNote。",
+                    critical=True,
+                )
+            else:
+                await self.alert(
+                    "麦克风持续收到纯零静音：请检查系统麦克风权限是否已开启，或外接麦克风是否被物理静音。",
+                    critical=True,
+                )
+            return
+
+        # 2. Very quiet audio (not pure zeros, just low level <-60 dB for 20s)
+        if rms >= 0.0008 and quiet_sec < 2.0:
             self._low_rms_since = None
             self._silence_alert_sent = False
         elif self._low_rms_since is None:
             self._low_rms_since = now
-        elif now - self._low_rms_since >= 18.0 and not self._silence_alert_sent:
+        elif (quiet_sec >= 20.0 or now - self._low_rms_since >= 20.0) and not self._silence_alert_sent:
             self._silence_alert_sent = True
-            await self.alert("麦克风音量持续接近零，请检查系统麦克风权限或是否选对了输入设备。", critical=True)
+            if self._active_capture_source == "system":
+                await self.alert("系统内录声音非常小（低于 -60 dB），请确认播放源未暂停或调高播放音量。")
+            else:
+                await self.alert("收音音量非常小（低于 -60 dB），建议将 Mac 稍微靠近讲台或在设置中核对输入麦克风。")
 
     # --- Streaming ASR Worker Loop ---
 
@@ -753,7 +1013,8 @@ class SessionManager:
     async def _asr_loop_turn(self, sid: str, storage: SessionStorage, audio: AudioStore) -> bool:
         """One round of live transcription. True once the recording has ended and everything is flushed."""
         await self._save_results(sid, storage)
-        chunk = int(max(1.0, float(self._asr_config().chunk_interval_sec or 2.0)) * SAMPLE_RATE)
+        # Feed 1.0s audio increments into AdaptiveSegmenter for crisp <1s pause commits and fast live previews
+        chunk = int(min(1.0, max(0.5, float(self._asr_config().chunk_interval_sec or 1.0))) * SAMPLE_RATE)
         ending = self._stopping or not self.is_recording  # before reading the total, or the last words are missed
         avail = audio.total_samples()
         pending = avail - self._processed_sample
@@ -834,6 +1095,8 @@ class SessionManager:
 
         self._asr_engine_label = out.engine_label
         self._consecutive_asr_failures = 0
+        for s0, s1 in out.silent_ranges:
+            storage.record_silence_coverage(s0, s1)
         self._queue_results(out.committed_texts, out.engine_label, out.lost_ranges, "切换模型时未能完成转写")
         self._processed_sample = end_sample
         self._open_start_sample = out.open_start_sample
@@ -891,7 +1154,9 @@ class SessionManager:
         if "1.7B" not in cfg.local_model or not SettingsStore._is_hf_model_complete(fallback):
             return False
         self._model_override = fallback
-        await self.alert(f"{reason}，本节课已临时切换至备用 {fallback}，下节课恢复原设置。")
+        msg = f"{reason}，本节课已临时切换至备用 {fallback}，下节课恢复原设置。"
+        await self.record_session_event(self._active_session_id, "engine", msg)
+        await self.alert(msg)
         return True
 
     async def _flush_active_asr(self, sid: str, storage: SessionStorage) -> None:
@@ -1101,15 +1366,15 @@ class SessionManager:
         await self.broadcast(self.current_proofread_payload(sid), transient=True)
 
     async def _proofread_worker_loop(self) -> None:
-        """Batch real-time proofread + contextual furigana worker powered by Antigravity CLI (agy).
+        """Incremental real-time proofread + contextual furigana worker powered by persistent Antigravity CLI.
 
-        Triggers when >= 3 segments queued, earliest queued waited >= 4.0s, or recording is stopping.
-        Processes up to 8 segments per batch with 4 preceding + 1 following context lines.
+        Dispatches immediately after a 0.25s micro-coalesce window (zero 1.8s idle wait) so new sentences
+        stream incrementally into the warm agy session and reuse Prompt Cache (>85% cache hit).
         """
         while True:
             try:
                 if not self._proofread_queue:
-                    await asyncio.sleep(0.4)
+                    await asyncio.sleep(0.12)
                     continue
 
                 cfg = self.settings_store.current.asr
@@ -1127,18 +1392,19 @@ class SessionManager:
                 elif self._proofread_paused_reason.startswith("冷却中"):
                     self._proofread_paused_reason = ""
 
+                # Micro-coalesce 0.25s in case multi-sentence split emitted 2 lines together, then push immediately!
                 oldest_age = now - self._proofread_queue[0][2]
-                ready = len(self._proofread_queue) >= 3 or oldest_age >= 4.0 or self._stopping
+                ready = len(self._proofread_queue) >= 2 or oldest_age >= 0.25 or self._stopping
                 if not ready:
-                    await asyncio.sleep(0.35)
+                    await asyncio.sleep(0.1)
                     continue
 
-                # Take up to 8 contiguous segments belonging to the same session
+                # Take up to 4 contiguous segments belonging to the same session for snappy incremental turnaround
                 target_sid = self._proofread_queue[0][0]
                 batch_ids: list[int] = []
                 remaining: list[tuple[str, int, float]] = []
                 for item in self._proofread_queue:
-                    if item[0] == target_sid and len(batch_ids) < 8:
+                    if item[0] == target_sid and len(batch_ids) < 4:
                         batch_ids.append(item[1])
                     else:
                         remaining.append(item)
@@ -1201,6 +1467,8 @@ class SessionManager:
                     handout_terms=handout.get("terms") or [],
                     handout_excerpt=handout.get("text") or "",
                     skip_agy=self._proofread_skip_agy,
+                    session_id=sid,
+                    on_usage=self._make_usage_callback(sid, storage, "proofread"),
                 )
             self._proofread_engine_label = engine_label
             self._refine_fail_streak = 0
@@ -1236,6 +1504,84 @@ class SessionManager:
                     updated_count += 1
                     await self.broadcast({"type": "segment_updated", "session_id": sid, "segment": updated})
                 self._proofread_deferred_ids.get(sid, set()).discard(seg_id)
+
+            # Second pass: apply safe automatic boundary corrections (merge_with_prev / split_texts)
+            import difflib
+            for item in results:
+                seg_id = int(item["id"])
+                if item.get("merge_with_prev"):
+                    cur_segs = storage.get_segments()
+                    pos_map = {int(s["id"]): i for i, s in enumerate(cur_segs)}
+                    pos = pos_map.get(seg_id)
+                    if pos is not None and pos > 0:
+                        prev_s = cur_segs[pos - 1]
+                        cur_s = cur_segs[pos]
+                        gap_sec = float(cur_s["start_sec"]) - float(prev_s["end_sec"])
+                        prev_txt = (prev_s.get("edited_text") or prev_s.get("text") or "").strip()
+                        cur_txt = (cur_s.get("edited_text") or cur_s.get("text") or "").strip()
+                        can_merge = (
+                            not prev_s.get("image_relpath")
+                            and not cur_s.get("image_relpath")
+                            and not prev_s.get("edited_text")
+                            and not cur_s.get("edited_text")
+                            and not prev_s.get("user_locked")
+                            and not cur_s.get("user_locked")
+                            and prev_s.get("status") != "refine_conflict"
+                            and cur_s.get("status") != "refine_conflict"
+                            and gap_sec <= 4.0
+                            and (len(prev_txt) + len(cur_txt)) <= 140
+                        )
+                        if can_merge:
+                            kept = storage.merge_segments(
+                                int(prev_s["id"]),
+                                seg_id,
+                                is_manual=False,
+                                furigana_fn=furigana_cb,
+                            )
+                            if kept:
+                                updated_count += 1
+                                self.index_db.update_meta(sid, segment_count=storage.get_segment_count())
+                                await self.broadcast(
+                                    {
+                                        "type": "segment_merged",
+                                        "session_id": sid,
+                                        "kept": kept,
+                                        "removed_id": seg_id,
+                                    }
+                                )
+                                continue
+
+                split_texts = item.get("split_texts") or []
+                if len(split_texts) >= 2:
+                    cur_s = storage.get_segment(seg_id)
+                    if (
+                        cur_s
+                        and not cur_s.get("image_relpath")
+                        and not cur_s.get("edited_text")
+                        and not cur_s.get("user_locked")
+                        and cur_s.get("status") != "refine_conflict"
+                    ):
+                        base_txt = (cur_s.get("text") or "").strip()
+                        joined_split = "".join(split_texts).strip()
+                        sim = difflib.SequenceMatcher(None, base_txt, joined_split).ratio() if base_txt else 0.0
+                        if len(base_txt) >= 22 and sim >= 0.92:
+                            created = storage.split_segment(
+                                seg_id,
+                                explicit_parts=split_texts,
+                                is_manual=False,
+                                furigana_fn=furigana_cb,
+                            )
+                            if created and len(created) >= 2:
+                                updated_count += 1
+                                self.index_db.update_meta(sid, segment_count=storage.get_segment_count())
+                                await self.broadcast(
+                                    {
+                                        "type": "segment_split",
+                                        "session_id": sid,
+                                        "original_id": seg_id,
+                                        "segments": created,
+                                    }
+                                )
             return {"ok": True, "updated": updated_count, "engine": engine_label}
         except Exception as e:
             err_str = str(e)
@@ -1296,6 +1642,152 @@ class SessionManager:
                 return {"ok": False, "processed": i, "updated": total_updated, "error": res.get("error", "")}
         return {"ok": True, "processed": len(target_ids), "updated": total_updated}
 
+    async def merge_segment_with_prev(self, session_id: str, segment_id: int) -> dict[str, Any]:
+        _, storage, _ = self.open_storage(session_id)
+        segs = storage.get_segments()
+        pos = next((i for i, s in enumerate(segs) if int(s["id"]) == int(segment_id)), None)
+        if pos is None:
+            raise KeyError("找不到该字幕行")
+        if pos == 0:
+            raise RuntimeError("这是第一句，没有上一句可以合并。")
+        prev_seg = segs[pos - 1]
+        cur_seg = segs[pos]
+        if prev_seg.get("image_relpath") or cur_seg.get("image_relpath"):
+            raise RuntimeError("板书截图卡片不能与普通字幕合并。")
+
+        kept = storage.merge_segments(
+            int(prev_seg["id"]),
+            int(cur_seg["id"]),
+            is_manual=True,
+            furigana_fn=lambda t: self.annotate_text_offline(storage, t),
+        )
+        if not kept:
+            raise RuntimeError("合并失败，请重试。")
+        self.index_db.update_meta(session_id, segment_count=storage.get_segment_count())
+        await self.broadcast(
+            {"type": "segment_merged", "session_id": session_id, "kept": kept, "removed_id": int(cur_seg["id"])}
+        )
+        await self.broadcast(self.current_proofread_payload(session_id), transient=True)
+        return {"ok": True, "kept": kept, "removed_id": int(cur_seg["id"])}
+
+    async def split_segment_manual(
+        self, session_id: str, segment_id: int, split_index: int
+    ) -> dict[str, Any]:
+        _, storage, _ = self.open_storage(session_id)
+        created = storage.split_segment(
+            int(segment_id),
+            split_index=int(split_index),
+            is_manual=True,
+            furigana_fn=lambda t: self.annotate_text_offline(storage, t),
+        )
+        if not created or len(created) < 2:
+            raise RuntimeError("拆分位置无效，请将光标放在句子中间后重试。")
+        self.index_db.update_meta(session_id, segment_count=storage.get_segment_count())
+        await self.broadcast(
+            {
+                "type": "segment_split",
+                "session_id": session_id,
+                "original_id": int(segment_id),
+                "segments": created,
+            }
+        )
+        await self.broadcast(self.current_proofread_payload(session_id), transient=True)
+        return {"ok": True, "original_id": int(segment_id), "segments": created}
+
+    async def reproofread_segment(
+        self, session_id: str, segment_id: int, *, hint: str = ""
+    ) -> dict[str, Any]:
+        """On-demand deep re-proofread for a single segment with full surrounding before+after context."""
+        _, storage, _ = self.open_storage(session_id)
+        all_segs = storage.get_segments()
+        pos = next((i for i, s in enumerate(all_segs) if int(s["id"]) == int(segment_id)), None)
+        if pos is None:
+            raise KeyError("找不到该字幕行")
+        seg = all_segs[pos]
+        if seg.get("image_relpath"):
+            raise RuntimeError("板书截图卡片不支持文字重改。")
+
+        cur_text = (seg.get("edited_text") or seg.get("text") or "").strip()
+        if not cur_text:
+            raise RuntimeError("该句为空，无法重改。")
+        start_version = int(seg.get("version") or 1)
+
+        ctx_before = [
+            (s.get("edited_text") or s.get("text") or "").strip()
+            for s in all_segs[max(0, pos - 6) : pos]
+            if not s.get("image_relpath")
+        ]
+        ctx_after = [
+            (s.get("edited_text") or s.get("text") or "").strip()
+            for s in all_segs[pos + 1 : min(len(all_segs), pos + 5)]
+            if not s.get("image_relpath")
+        ]
+        handout = storage.get_handout()
+
+        # Reset circuit breaker on explicit user request so manual retry always runs
+        self._refine_circuit_until = 0.0
+        self._proofread_paused_reason = ""
+        self._proofread_in_flight_ids.add(int(segment_id))
+        await self.broadcast(self.current_proofread_payload(session_id), transient=True)
+        try:
+            async with self._reproofread_sem:
+                results, engine_label = await self.llm.proofread_batch(
+                    settings=self.settings_store.current,
+                    batch_items=[{"id": int(segment_id), "text": cur_text}],
+                    context_before=ctx_before,
+                    context_after=ctx_after,
+                    handout_terms=handout.get("terms") or [],
+                    handout_excerpt=handout.get("text") or "",
+                    skip_agy=self._proofread_skip_agy,
+                    force_deep=True,
+                    user_hint=hint,
+                    session_id=session_id,
+                    on_usage=self._make_usage_callback(session_id, storage, "reproofread"),
+                )
+            self._proofread_engine_label = engine_label
+            self._refine_fail_streak = 0
+            item = results[0]
+            prev_t = ctx_before[-1] if ctx_before else ""
+            next_t = ctx_after[0] if ctx_after else ""
+
+            def furigana_cb(t: str) -> str:
+                return self.annotate_text_offline(storage, t)
+
+            # If the user already accepted/dismissed/edited this sentence while AI was running, respect their decision!
+            latest_before_write = storage.get_segment(int(segment_id))
+            if not latest_before_write or int(latest_before_write.get("version") or 1) != start_version:
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "skipped_due_to_user_action": True,
+                    "segment": latest_before_write or seg,
+                    "engine": engine_label,
+                }
+
+            updated = storage.refine_segment(
+                int(segment_id),
+                item["text"],
+                ruby_text=item.get("ruby") or None,
+                prev_text=prev_t,
+                next_text=next_t,
+                handout_terms=handout.get("terms") or [],
+                furigana_fn=furigana_cb,
+                allow_locked=True,
+            )
+            self._proofread_deferred_ids.get(session_id, set()).discard(int(segment_id))
+            if updated:
+                await self.broadcast({"type": "segment_updated", "session_id": session_id, "segment": updated})
+                changed = (
+                    updated.get("status") == "refine_conflict"
+                    or (updated.get("text") or "").strip() != cur_text
+                )
+                return {"ok": True, "changed": changed, "segment": updated, "engine": engine_label}
+            latest = storage.get_segment(int(segment_id)) or seg
+            return {"ok": True, "changed": False, "segment": latest, "engine": engine_label}
+        finally:
+            self._proofread_in_flight_ids.discard(int(segment_id))
+            await self.broadcast(self.current_proofread_payload(session_id), transient=True)
+
     # --- Metrics Broadcast ---
 
     def current_metrics_payload(self) -> dict[str, Any]:
@@ -1319,6 +1811,8 @@ class SessionManager:
             "recording": self.is_recording,
             "recorder_problem": self.recorder.problem,
             "session_id": self._active_session_id,
+            "capture_source": self._active_capture_source if self.is_recording else self.settings_store.current.asr.capture_source,
+            "capture_app_bundle": self._active_capture_app if self.is_recording else self.settings_store.current.asr.capture_app_bundle,
             "duration_sec": dur,
             "rms": float(ev.get("rms", 0.0)) if self.is_recording else 0.0,
             "last_saved_ago_sec": ago,
@@ -1335,7 +1829,12 @@ class SessionManager:
                 payload = self.current_metrics_payload()
                 await self.broadcast(payload, transient=True)
                 if self.is_recording and self.recorder.manifest is self._telemetry():
-                    await self._check_level(float(payload["rms"]))
+                    ev = self._telemetry()
+                    await self._check_level(
+                        float(payload["rms"]),
+                        quiet_sec=float(ev.get("quiet_sec") or 0.0),
+                        zero_signal_sec=float(ev.get("zero_signal_sec") or 0.0),
+                    )
                 # Warn if disk space drops below 1.5 GB during recording
                 free_gb = payload.get("disk_free_gb")
                 if self.is_recording and free_gb is not None and 0 <= free_gb < 1.5:
@@ -1517,6 +2016,7 @@ class SessionManager:
                 purpose="lookup",
                 system_prompt=LOOKUP_SYSTEM_PROMPT,
                 user_prompt=user_prompt,
+                on_usage=self._make_usage_callback(session_id, storage, "lookup"),
             ):
                 used_prov, used_model = prov, mod
                 acc.append(delta)
@@ -1593,6 +2093,7 @@ class SessionManager:
                 purpose="lookup",
                 system_prompt=LOOKUP_SYSTEM_PROMPT,
                 user_prompt=user_prompt,
+                on_usage=self._make_usage_callback(session_id, storage, "lookup"),
             ):
                 used_prov, used_model = prov, mod
                 acc.append(delta)
@@ -1698,6 +2199,7 @@ class SessionManager:
                 missing_ranges=missing_ranges,
                 existing_chunk_cache=prev_cache,
                 on_progress=on_progress,
+                on_usage=self._make_usage_callback(session_id, storage, "summary"),
             )
             done = storage.update_summary(
                 summary_id, markdown=final_md, status="done", chunk_cache=cache
@@ -1735,5 +2237,10 @@ class SessionManager:
         for t in live:
             t.cancel()
         await asyncio.gather(*live, return_exceptions=True)
+        for st in list(self._storage_cache.values()):
+            try:
+                st.sync_transcript_md()
+            except Exception:
+                pass
         self.furigana.close()
         await self.llm.close()

@@ -10,7 +10,8 @@ from typing import Iterable, Optional
 # Kana (hiragana + katakana)
 RE_KANA = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
 RE_KANJI = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF々ヶ]")
-RE_RUBY_TAG = re.compile(r"([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+)\[([ぁ-ゖァ-ヶー]+)\]")
+RE_BRACE_RUBY = re.compile(r"\{([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+)\|([ぁ-ゖァ-ヶー]+)\}")
+RE_LEGACY_RUBY = re.compile(r"([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+)\[([ぁ-ゖァ-ヶー]+)\]")
 
 # Characters that exist in Simplified Chinese prose but NOT in standard Japanese kanji
 ZH_ONLY_CHARS = set(
@@ -68,10 +69,12 @@ RE_EMBEDDED_JA_WORD = re.compile(
 
 
 def strip_ruby(ruby_text: str) -> str:
-    """Remove `[kana]` annotations to recover exact plain text."""
+    """Remove `{base|kana}` (and legacy `base[kana]`) annotations to recover exact plain text."""
     if not ruby_text:
         return ""
-    return RE_RUBY_TAG.sub(r"\1", ruby_text)
+    s = RE_BRACE_RUBY.sub(r"\1", ruby_text)
+    s = RE_LEGACY_RUBY.sub(r"\1", s)
+    return s
 
 
 def is_valid_ruby_for_plain(ruby_text: str, plain_text: str) -> bool:
@@ -82,11 +85,44 @@ def is_valid_ruby_for_plain(ruby_text: str, plain_text: str) -> bool:
 
 
 def normalize_ruby_markup(ruby_text: str) -> str:
-    """Clean stray spaces or malformed brackets in LLM-generated ruby markup."""
+    """Normalize `{汉字|平假名}` markup and convert any legacy `汉字[平假名]` safely without swallowing Chinese prose."""
     if not ruby_text:
         return ""
-    # Convert full-width brackets if model accidentally used 【】 or （）? Only fix `[...]` whitespace
-    s = re.sub(r"([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+)\[\s*([ぁ-ゖァ-ヶー]+)\s*\]", r"\1[\2]", ruby_text)
+    # Normalize spaces inside `{base | kana}`
+    s = re.sub(
+        r"\{\s*([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+)\s*\|\s*([ぁ-ゖァ-ヶー]+)\s*\}",
+        r"{\1|\2}",
+        ruby_text,
+    )
+
+    # Convert any accidental legacy `base[kana]` from LLM into unambiguous `{kanji|kana}`
+    legacy_boundary = ZH_PROSE_BOUNDARY | set("叫到用有每第种个件项词句字")
+
+    def _upgrade_legacy(m: re.Match[str]) -> str:
+        run = m.group(1)
+        kana = m.group(2)
+        # Keep only trailing kanji after the last Chinese prose boundary character
+        cut = 0
+        for idx, ch in enumerate(run):
+            if ch in legacy_boundary:
+                cut = idx + 1
+        prefix = run[:cut]
+        cand = run[cut:]
+        if not cand:
+            cand = run[-1:]
+            prefix = run[:-1]
+        # Bound kanji length plausibly by mora length so preceding Chinese words aren't swallowed
+        max_kanji = 1 if len(kana) <= 2 else min(4, max(1, (len(kana) + 1) // 2))
+        if len(cand) > max_kanji:
+            prefix += cand[:-max_kanji]
+            cand = cand[-max_kanji:]
+        return f"{prefix}{{{cand}|{kana}}}"
+
+    s = re.sub(
+        r"([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+)\[\s*([ぁ-ゖァ-ヶー]+)\s*\]",
+        _upgrade_legacy,
+        s,
+    )
     return s.strip()
 
 
@@ -242,17 +278,17 @@ class FuriganaAnnotator:
 
     def _annotate_embedded_ja_words(self, text: str) -> str:
         """Annotate tightly-bound Japanese kanji+kana words inside Chinese prose without touching Chinese chars."""
-        # Skip already-annotated segments containing [...]
-        parts = re.split(r"([\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+\[[ぁ-ゖァ-ヶー]+\])", text)
+        # Skip already-annotated segments containing `{...|...}`
+        parts = re.split(r"(\{[\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+\|[ぁ-ゖァ-ヶー]+\})", text)
         res: list[str] = []
         for p in parts:
-            if not p or "[" in p:
+            if not p or p.startswith("{"):
                 res.append(p)
                 continue
 
             def _repl(m: re.Match[str]) -> str:
                 word = m.group(1)
-                # Trim leading Chinese prose boundary characters (e.g. "和出会い" -> "和" + "出会[であ]い")
+                # Trim leading Chinese prose boundary characters (e.g. "和出会い" -> "和" + "{出会|であ}い")
                 cut = 0
                 while cut < len(word) and word[cut] in ZH_PROSE_BOUNDARY:
                     cut += 1
@@ -271,6 +307,8 @@ class FuriganaAnnotator:
             return text
         res = text
         for term, ann in term_map.items():
-            if term in res and f"{term}[" not in res:
-                res = res.replace(term, ann)
+            # Replace only outside existing `{...|...}` annotations
+            if term in res and f"{{{term}|" not in res:
+                parts = re.split(r"(\{[\u4E00-\u9FFF\u3400-\u4DBF々ヶ]+\|[ぁ-ゖァ-ヶー]+\})", res)
+                res = "".join(p if p.startswith("{") else p.replace(term, ann) for p in parts)
         return res
