@@ -158,18 +158,23 @@ async def probe_deeptutor(
             except Exception as e:
                 log.debug("probe Notebooks failed: %s", e)
 
-            # Check MCP registration status
+            # Check MCP registration status (DeepTutor returns status as a list of {name, status, tools, ...})
             try:
                 mcp_r = await client.get(f"{url}/api/settings/mcp")
                 if mcp_r.status_code == 200:
                     mcp_data = mcp_r.json()
                     servers = mcp_data.get("servers", {}) if isinstance(mcp_data, dict) else {}
-                    statuses = mcp_data.get("status", {}) if isinstance(mcp_data, dict) else {}
+                    statuses = mcp_data.get("status") if isinstance(mcp_data, dict) else None
                     sname = result["mcp_server_name"]
                     if isinstance(servers, dict) and sname in servers:
                         result["mcp_registered"] = True
                     if isinstance(statuses, dict) and sname in statuses:
                         result["mcp_status"] = statuses[sname]
+                    elif isinstance(statuses, list):
+                        for row in statuses:
+                            if isinstance(row, dict) and str(row.get("name") or "") == sname:
+                                result["mcp_status"] = row
+                                break
             except Exception as e:
                 log.debug("probe MCP failed: %s", e)
 
@@ -667,8 +672,15 @@ async def register_kotonote_mcp_in_deeptutor(
                     pass
                 return {"ok": False, "server_name": clean_name, "error": f"DeepTutor 返回 HTTP {r.status_code}: {detail[:300]}"}
             data = r.json() if r.content else {}
-            status_map = data.get("status", {}) if isinstance(data, dict) else {}
-            srv_status = status_map.get(clean_name, {}) if isinstance(status_map, dict) else {}
+            status_raw = data.get("status") if isinstance(data, dict) else None
+            srv_status: dict[str, Any] = {}
+            if isinstance(status_raw, dict) and clean_name in status_raw:
+                srv_status = status_raw[clean_name]
+            elif isinstance(status_raw, list):
+                for row in status_raw:
+                    if isinstance(row, dict) and str(row.get("name") or "") == clean_name:
+                        srv_status = row
+                        break
             return {
                 "ok": True,
                 "server_name": clean_name,
