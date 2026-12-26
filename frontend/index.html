@@ -42,6 +42,10 @@
           <span>📱</span>
           <span class="btn-label">iPad</span>
         </button>
+        <button id="btn-deeptutor" class="icon-btn mac-only" title="联动 Open DeepTutor（同步知识库/笔记本/刷题队列/任务板 + 双向 MCP 接入）">
+          <span>🎓</span>
+          <span class="btn-label">DeepTutor</span>
+        </button>
         <button id="btn-archive-gdrive" class="icon-btn mac-only" title="压缩上传本节课至 Google Drive 并释放本地空间" disabled>
           <span>☁️</span>
           <span class="btn-label">传云盘</span>
@@ -256,6 +260,7 @@
               <button id="btn-gen-checkpoint-summary" class="ghost-btn small">阶段小结</button>
             </div>
             <div class="summary-toolbar-right">
+              <button id="btn-summary-deeptutor" class="ghost-btn small mac-only" title="把本课笔记、逐字稿、练习题与作业同步到 Open DeepTutor">🎓 同步 DeepTutor</button>
               <button id="btn-copy-summary" class="ghost-btn small" disabled>复制 Markdown</button>
               <button id="btn-download-summary" class="ghost-btn small" disabled>导出 .md</button>
             </div>
@@ -659,6 +664,121 @@
           <div class="modal-footer-btns">
             <button class="ghost-btn close-modal" data-close="settings-modal">取消</button>
             <button id="btn-save-settings" class="primary-btn">保存设置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- DeepTutor Integration Hub Modal -->
+    <div id="deeptutor-modal" class="modal-backdrop hidden">
+      <div class="modal-card modal-wide">
+        <div class="modal-header">
+          <h3>🎓 Open DeepTutor 双向联动中心</h3>
+          <button class="text-btn close-modal" data-close="deeptutor-modal">关闭</button>
+        </div>
+        <div class="settings-body">
+          <!-- 1. Service Status & Launch -->
+          <div class="settings-section">
+            <div class="dt-status-head">
+              <div class="dt-status-indicator">
+                <span id="dt-status-dot" class="dot dot-idle"></span>
+                <strong id="dt-status-text">正在检测本机 Open DeepTutor…</strong>
+              </div>
+              <div class="dt-head-actions">
+                <button id="btn-dt-launch" class="ghost-btn small hidden">🚀 启动 Open DeepTutor</button>
+                <a id="btn-dt-open-web" class="ghost-btn small hidden" href="http://127.0.0.1:18802" target="_blank" rel="noopener">↗ 打开 DeepTutor</a>
+                <button id="btn-dt-refresh" class="ghost-btn small">🔄 刷新</button>
+              </div>
+            </div>
+            <label class="full-width" style="margin-top:8px;">
+              <span>DeepTutor 后端服务地址（Open DeepTutor 桌面版默认 <code>http://127.0.0.1:18801</code>）</span>
+              <input id="dt-base-url" type="text" value="http://127.0.0.1:18801" placeholder="http://127.0.0.1:18801" />
+            </label>
+          </div>
+
+          <!-- 2. Bidirectional MCP Integration -->
+          <div class="settings-section">
+            <div class="dt-status-head">
+              <div>
+                <h4 style="margin:0;">1. 双向 MCP 联动（在 DeepTutor 对话中直接反查 KotoNote 历史课）</h4>
+                <div id="dt-mcp-detail" class="muted-hint" style="font-size:12px;margin-top:4px;">
+                  接入后，你在 DeepTutor 聊天/复习/出题时，AI 可直接检索你上过的所有日语课原话、板书 OCR、疑难本并附带原声时间戳跳转链接。
+                </div>
+              </div>
+              <div class="dt-head-actions">
+                <span id="dt-mcp-badge" class="count-pill">未检测</span>
+                <button id="btn-dt-register-mcp" class="primary-btn small">🔌 一键接入 MCP</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. One-Click Lesson Sync -->
+          <div class="settings-section">
+            <div class="dt-status-head" style="margin-bottom:8px;">
+              <h4 style="margin:0;">2. 本课一键同步到 DeepTutor</h4>
+              <span id="dt-lesson-title" class="muted-hint" style="font-size:12px;">未选择课程</span>
+            </div>
+
+            <div class="dt-sync-grid">
+              <div class="dt-sync-item">
+                <label class="checkbox-row" style="font-weight:600;">
+                  <input id="dt-sync-kb" type="checkbox" checked />
+                  <span>📚 同步到知识库（笔记 + 逐字稿 + 讲义/板书 OCR）</span>
+                </label>
+                <input id="dt-kb-name" list="dt-kb-list" type="text" value="日语课堂_KotoNote" placeholder="输入或选择已有知识库名" />
+                <datalist id="dt-kb-list"></datalist>
+              </div>
+
+              <div class="dt-sync-item">
+                <label class="checkbox-row" style="font-weight:600;">
+                  <input id="dt-sync-notebook" type="checkbox" checked />
+                  <span>📒 同步到笔记本（5 板块总结 + 疑难词句本）</span>
+                </label>
+                <input id="dt-notebook-name" list="dt-notebook-list" type="text" value="KotoNote 日语课堂笔记" placeholder="输入或选择已有笔记本名" />
+                <datalist id="dt-notebook-list"></datalist>
+              </div>
+
+              <div class="dt-sync-item">
+                <label class="checkbox-row" style="font-weight:600;">
+                  <input id="dt-sync-practice" type="checkbox" checked />
+                  <span>✍️ 自动出日语练习题 → 写入刷题复习队列</span>
+                </label>
+                <div class="dt-quiz-row">
+                  <label class="dt-inline-field">
+                    <span>题数</span>
+                    <input id="dt-quiz-count" type="number" min="3" max="20" value="8" />
+                  </label>
+                  <label class="dt-inline-field" style="flex:1;">
+                    <span>导入位置</span>
+                    <select id="dt-quiz-target">
+                      <option value="bank" selected>刷题题库（Practice Bank）</option>
+                      <option value="mistakes">错题重点复习（Mistakes）</option>
+                    </select>
+                  </label>
+                  <label class="checkbox-row" style="margin:0;white-space:nowrap;" title="忽略本课已缓存的题目，调用 AI 重新生成一套">
+                    <input id="dt-regen-quiz" type="checkbox" />
+                    <span>重新出题</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="dt-sync-item">
+                <label class="checkbox-row" style="font-weight:600;">
+                  <input id="dt-sync-tasks" type="checkbox" checked />
+                  <span>✅ 提取第 5 板块「作业与预告」→ 写入任务板（自动去重）</span>
+                </label>
+                <div class="muted-hint" style="font-size:11.5px;">同时自动在本地 <code>deeptutor_mirror/</code> 保留干净的纯 Markdown 镜像，绝不上传大体积 WAV 录音。</div>
+              </div>
+            </div>
+
+            <div id="dt-sync-results" class="dt-sync-results hidden"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <span class="muted-hint">支持任意已开启的 Open DeepTutor 桌面版或自托管实例</span>
+          <div class="modal-footer-btns">
+            <button class="ghost-btn close-modal" data-close="deeptutor-modal">关闭</button>
+            <button id="btn-dt-sync-now" class="primary-btn">🚀 同步本课到 DeepTutor</button>
           </div>
         </div>
       </div>

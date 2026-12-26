@@ -2335,6 +2335,7 @@ const USAGE_TASK_META = [
   { key: "reproofread", label: "🔄 手动重改" },
   { key: "lookup", label: "🔍 划词与追问" },
   { key: "summary", label: "📝 课后总结" },
+  { key: "deeptutor_quiz", label: "🎓 DeepTutor 出题" },
 ];
 
 function renderAiUsageUI(usage) {
@@ -3289,6 +3290,268 @@ document.getElementById("btn-copy-ipad-url")?.addEventListener("click", async ()
   setTimeout(() => (b.textContent = "复制链接"), 1200);
 });
 
+// --- DeepTutor Integration Hub ---
+
+let dtLastProbe = null;
+
+function renderDeepTutorStatus(info) {
+  dtLastProbe = info || null;
+  const dot = document.getElementById("dt-status-dot");
+  const text = document.getElementById("dt-status-text");
+  const btnLaunch = document.getElementById("btn-dt-launch");
+  const btnOpenWeb = document.getElementById("btn-dt-open-web");
+  const mcpBadge = document.getElementById("dt-mcp-badge");
+  const mcpDetail = document.getElementById("dt-mcp-detail");
+  const btnMcp = document.getElementById("btn-dt-register-mcp");
+  const kbList = document.getElementById("dt-kb-list");
+  const nbList = document.getElementById("dt-notebook-list");
+
+  if (!info) return;
+  if (info.online) {
+    if (dot) dot.className = "dot dot-ok";
+    if (text) text.textContent = `DeepTutor 已在线（${info.base_url}）`;
+    btnLaunch?.classList.add("hidden");
+    if (btnOpenWeb) {
+      btnOpenWeb.href = info.web_url || "http://127.0.0.1:18802";
+      btnOpenWeb.classList.remove("hidden");
+    }
+  } else {
+    if (dot) dot.className = "dot dot-warn";
+    if (text) text.textContent = info.error || "DeepTutor 当前未运行";
+    btnLaunch?.classList.toggle("hidden", !info.app_installed);
+    btnOpenWeb?.classList.add("hidden");
+  }
+
+  // Populate datalists from live DeepTutor KBs & Notebooks
+  if (kbList) {
+    kbList.innerHTML = (info.kbs || [])
+      .filter((k) => !k.read_only)
+      .map((k) => `<option value="${escapeHtml(k.name)}"></option>`)
+      .join("");
+  }
+  if (nbList) {
+    nbList.innerHTML = (info.notebooks || [])
+      .map((n) => `<option value="${escapeHtml(n.name)}"></option>`)
+      .join("");
+  }
+
+  // MCP status badge
+  if (mcpBadge && mcpDetail) {
+    if (!info.online) {
+      mcpBadge.textContent = "等待服务上线";
+      if (btnMcp) btnMcp.disabled = true;
+    } else if (info.mcp_registered) {
+      const st = info.mcp_status || {};
+      const toolsCount = Array.isArray(st.tools) ? st.tools.length : Number(st.tool_count || 0);
+      const stateStr = String(st.status || st.state || "connected");
+      mcpBadge.textContent = toolsCount > 0 ? `已接入 · ${toolsCount} 个工具` : `已注册 (${stateStr})`;
+      mcpDetail.textContent = `KotoNote MCP Server (${info.mcp_server_name || "kotonote"}) 已接入 DeepTutor。在 DeepTutor 对话里直接问「老师哪节课讲过…」即可反查历史原话与板书！`;
+      if (btnMcp) {
+        btnMcp.disabled = false;
+        btnMcp.textContent = "🔄 重新注册 / 刷新 MCP";
+      }
+    } else {
+      mcpBadge.textContent = "未接入";
+      mcpDetail.textContent = "点击右侧按钮一键把 KotoNote 本地 MCP Server 写入 DeepTutor，无需手改配置，立即支持在 DeepTutor 对话中检索所有日语课原话与时间戳。";
+      if (btnMcp) {
+        btnMcp.disabled = false;
+        btnMcp.textContent = "🔌 一键接入 MCP";
+      }
+    }
+  }
+}
+
+async function refreshDeepTutorStatus() {
+  const urlInput = document.getElementById("dt-base-url");
+  const baseUrl = (urlInput?.value || "").trim();
+  const text = document.getElementById("dt-status-text");
+  if (text) text.textContent = "正在检测本机 Open DeepTutor…";
+  try {
+    const qs = baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : "";
+    const info = await api(`/api/deeptutor/status${qs}`);
+    renderDeepTutorStatus(info);
+  } catch (err) {
+    renderDeepTutorStatus({ online: false, error: `检测失败：${err.message}` });
+  }
+}
+
+async function openDeepTutorModal() {
+  const modal = document.getElementById("deeptutor-modal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+
+  const dtCfg = state.settings?.deeptutor || {};
+  const setVal = (id, val) => {
+    const node = document.getElementById(id);
+    if (node && val !== undefined && val !== null) node.value = String(val);
+  };
+  const setChk = (id, val) => {
+    const node = document.getElementById(id);
+    if (node) node.checked = Boolean(val);
+  };
+  setVal("dt-base-url", dtCfg.base_url || "http://127.0.0.1:18801");
+  setVal("dt-kb-name", dtCfg.kb_name || "日语课堂_KotoNote");
+  setVal("dt-notebook-name", dtCfg.notebook_name || "KotoNote 日语课堂笔记");
+  setChk("dt-sync-kb", dtCfg.sync_knowledge_base !== false);
+  setChk("dt-sync-notebook", dtCfg.sync_notebook !== false);
+  setChk("dt-sync-practice", dtCfg.sync_practice_quiz !== false);
+  setChk("dt-sync-tasks", dtCfg.sync_task_board !== false);
+  setVal("dt-quiz-count", dtCfg.quiz_count || 8);
+  setVal("dt-quiz-target", dtCfg.quiz_target || "bank");
+  setChk("dt-regen-quiz", false);
+
+  const titleEl = document.getElementById("dt-lesson-title");
+  const btnSync = document.getElementById("btn-dt-sync-now");
+  if (state.session) {
+    if (titleEl) titleEl.textContent = `当前课程：${state.session.title}（${state.segments.length} 句 / ${state.lookups.length} 疑难）`;
+    if (btnSync) btnSync.disabled = false;
+  } else {
+    if (titleEl) titleEl.textContent = "尚未选中课程（请先在「📚 课程」打开或录制一节课）";
+    if (btnSync) btnSync.disabled = true;
+  }
+  const resBox = document.getElementById("dt-sync-results");
+  if (resBox) {
+    resBox.classList.add("hidden");
+    resBox.innerHTML = "";
+  }
+  await refreshDeepTutorStatus();
+}
+
+document.getElementById("btn-deeptutor")?.addEventListener("click", openDeepTutorModal);
+document.getElementById("btn-summary-deeptutor")?.addEventListener("click", openDeepTutorModal);
+document.getElementById("btn-dt-refresh")?.addEventListener("click", refreshDeepTutorStatus);
+
+document.getElementById("btn-dt-launch")?.addEventListener("click", async () => {
+  const btn = document.getElementById("btn-dt-launch");
+  const text = document.getElementById("dt-status-text");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/deeptutor/launch", { method: "POST" });
+    if (!res.ok) {
+      showAlert(res.error || "启动 Open DeepTutor 失败");
+      return;
+    }
+    if (text) text.textContent = res.message || "正在启动 Open DeepTutor，等待服务就绪…";
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const baseUrl = (document.getElementById("dt-base-url")?.value || "").trim();
+      const qs = baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : "";
+      const info = await api(`/api/deeptutor/status${qs}`);
+      if (info.online) {
+        renderDeepTutorStatus(info);
+        break;
+      }
+    }
+  } catch (err) {
+    showAlert(`启动 DeepTutor 失败：${err.message}`);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+document.getElementById("btn-dt-register-mcp")?.addEventListener("click", async () => {
+  const btn = document.getElementById("btn-dt-register-mcp");
+  const old = btn?.textContent || "🔌 一键接入 MCP";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "接入中…";
+  }
+  try {
+    const baseUrl = (document.getElementById("dt-base-url")?.value || "").trim();
+    const res = await api("/api/deeptutor/register-mcp", {
+      method: "POST",
+      body: { base_url: baseUrl || undefined },
+    });
+    if (!res.ok) {
+      showAlert(`MCP 接入失败：${res.error || "未知错误"}`);
+    } else {
+      showAlert(`🔌 ${res.message || "KotoNote MCP Server 已接入 DeepTutor！"}`);
+      await refreshDeepTutorStatus();
+    }
+  } catch (err) {
+    showAlert(`MCP 接入失败：${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      if (btn.textContent === "接入中…") btn.textContent = old;
+    }
+  }
+});
+
+document.getElementById("btn-dt-sync-now")?.addEventListener("click", async () => {
+  if (!state.session) return;
+  const btn = document.getElementById("btn-dt-sync-now");
+  const resBox = document.getElementById("dt-sync-results");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "同步与出题中（可能需要 10–30 秒）…";
+  }
+  if (resBox) {
+    resBox.classList.remove("hidden");
+    resBox.innerHTML = `<div class="dt-result-row is-skipped">⏳ 正在整理本课 Markdown、上传知识库、写入笔记本并生成日语练习题，请稍候…</div>`;
+  }
+  try {
+    const body = {
+      base_url: (document.getElementById("dt-base-url")?.value || "").trim() || undefined,
+      kb_name: (document.getElementById("dt-kb-name")?.value || "").trim() || undefined,
+      notebook_name: (document.getElementById("dt-notebook-name")?.value || "").trim() || undefined,
+      sync_knowledge_base: Boolean(document.getElementById("dt-sync-kb")?.checked),
+      sync_notebook: Boolean(document.getElementById("dt-sync-notebook")?.checked),
+      sync_practice_quiz: Boolean(document.getElementById("dt-sync-practice")?.checked),
+      sync_task_board: Boolean(document.getElementById("dt-sync-tasks")?.checked),
+      quiz_count: Number(document.getElementById("dt-quiz-count")?.value || 8),
+      quiz_target: document.getElementById("dt-quiz-target")?.value || "bank",
+      regenerate_quiz: Boolean(document.getElementById("dt-regen-quiz")?.checked),
+    };
+    const data = await api(`/api/sessions/${state.session.id}/sync-deeptutor`, {
+      method: "POST",
+      body,
+    });
+    if (state.settings) {
+      state.settings.deeptutor = { ...(state.settings.deeptutor || {}), ...body };
+    }
+    const labels = [
+      ["knowledge_base", "📚 知识库"],
+      ["notebook", "📒 笔记本"],
+      ["practice", "✍️ 刷题队列"],
+      ["task_board", "✅ 任务板"],
+    ];
+    const rows = [];
+    if (data.error) {
+      rows.push(`<div class="dt-result-row is-error">❌ ${escapeHtml(data.error)}</div>`);
+    }
+    for (const [key, title] of labels) {
+      const item = (data.results || {})[key] || { status: "skipped" };
+      const st = item.status || "skipped";
+      const icon = st === "ok" ? "✅" : st === "error" ? "⚠️" : "⏭️";
+      const cls = st === "ok" ? "is-ok" : st === "error" ? "is-error" : "is-skipped";
+      const msg = item.message || item.error || "已跳过";
+      rows.push(`<div class="dt-result-row ${cls}"><span>${icon}</span><span><strong>${title}：</strong>${escapeHtml(msg)}</span></div>`);
+    }
+    const samples = data.results?.practice?.sample_questions || [];
+    if (samples.length > 0) {
+      const listHtml = samples
+        .map((q) => `<li>${escapeHtml(q.question)} <span class="muted-hint">（${escapeHtml(q.type)} · 答案：${escapeHtml(q.answer)}）</span></li>`)
+        .join("");
+      rows.push(`<div class="dt-quiz-preview"><strong>已导入练习题预览（前 ${samples.length} 题）：</strong><ol>${listHtml}</ol></div>`);
+    }
+    if (data.mirror_dir) {
+      rows.push(`<div class="muted-hint" style="font-size:11.5px;margin-top:4px;">📁 本地纯净镜像已更新：<code>${escapeHtml(data.mirror_dir)}</code></div>`);
+    }
+    if (resBox) resBox.innerHTML = rows.join("");
+    await refreshDeepTutorStatus();
+  } catch (err) {
+    if (resBox) {
+      resBox.innerHTML = `<div class="dt-result-row is-error">❌ 同步失败：${escapeHtml(err.message)}</div>`;
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "🚀 同步本课到 DeepTutor";
+    }
+  }
+});
+
 // --- Bootstrap ---
 
 function clearCurrentSessionView() {
@@ -3364,10 +3627,39 @@ async function init() {
     updateCaptureSourceBadge(boot.settings.asr?.capture_source || "mic");
     updateStatusBarAiLabel(boot.settings);
     applyFuriganaVisibility(boot.settings.asr?.enable_furigana !== false);
-    if (boot.active_session_id) {
-      await loadSession(boot.active_session_id);
-    } else if (boot.latest_session_id) {
-      await loadSession(boot.latest_session_id);
+
+    // Support deep links from DeepTutor MCP citations: /?session=<id>&t=<sec>
+    const params = new URLSearchParams(window.location.search);
+    const jumpSid = (params.get("session") || "").trim();
+    const jumpSecRaw = params.get("t");
+    const targetSid = jumpSid || boot.active_session_id || boot.latest_session_id;
+    if (targetSid) {
+      await loadSession(targetSid);
+      if (jumpSecRaw !== null && jumpSecRaw !== "") {
+        const targetSec = Math.max(0, Number(jumpSecRaw) || 0);
+        // Find closest segment and highlight it
+        let closest = null;
+        let bestDiff = Infinity;
+        for (const seg of state.segments) {
+          const d = Math.abs(Number(seg.start_sec || 0) - targetSec);
+          if (d < bestDiff) {
+            bestDiff = d;
+            closest = seg;
+          }
+        }
+        if (closest) {
+          state.autoFollow = false;
+          const row = el.transcriptList.querySelector(`.segment-row[data-seg-id="${closest.id}"]`);
+          if (row) {
+            row.scrollIntoView({ behavior: "smooth", block: "center" });
+            row.classList.add("seg-jump-highlight");
+            setTimeout(() => row.classList.remove("seg-jump-highlight"), 3500);
+          }
+        }
+        if (!IS_IPAD_MODE) {
+          playAudioAt(targetSec);
+        }
+      }
     }
   } catch (err) {
     showAlert(`初始化失败：${err.message}`);

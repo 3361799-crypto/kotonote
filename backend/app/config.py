@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field, asdict
@@ -73,6 +74,21 @@ class LLMTargetSettings:
 
 
 @dataclass
+class DeepTutorSettings:
+    enabled: bool = True
+    base_url: str = "http://127.0.0.1:18801"
+    kb_name: str = "日语课堂_KotoNote"
+    notebook_name: str = "KotoNote 日语课堂笔记"
+    sync_knowledge_base: bool = True
+    sync_notebook: bool = True
+    sync_practice_quiz: bool = True
+    sync_task_board: bool = True
+    quiz_count: int = 8
+    quiz_target: str = "bank"  # bank | mistakes
+    mcp_server_name: str = "kotonote"
+
+
+@dataclass
 class AppSettings:
     asr: ASRSettings = field(default_factory=ASRSettings)
     lookup_llm: LLMTargetSettings = field(
@@ -100,6 +116,7 @@ class AppSettings:
             reasoning_effort="low",
         )
     )
+    deeptutor: DeepTutorSettings = field(default_factory=DeepTutorSettings)
     enable_fallback_llm: bool = False
     expected_hours: float = 4.0
     context_window_before: int = 12
@@ -147,6 +164,23 @@ class AppSettings:
                     valid["reasoning_effort"] = "medium" if field_name == "summary_llm" else "low"
                     valid["base_url"] = ""
                 setattr(base, field_name, LLMTargetSettings(**{**asdict(cur), **valid}))
+        dt_raw = raw.get("deeptutor")
+        if isinstance(dt_raw, dict):
+            valid_dt = {k: v for k, v in dt_raw.items() if hasattr(base.deeptutor, k)}
+            if "base_url" in valid_dt:
+                valid_dt["base_url"] = str(valid_dt["base_url"] or "http://127.0.0.1:18801").strip().rstrip("/")
+            if "quiz_count" in valid_dt:
+                try:
+                    valid_dt["quiz_count"] = max(3, min(20, int(valid_dt["quiz_count"])))
+                except Exception:
+                    valid_dt["quiz_count"] = 8
+            if "quiz_target" in valid_dt:
+                qt = str(valid_dt["quiz_target"] or "bank").strip().lower()
+                valid_dt["quiz_target"] = qt if qt in ("bank", "mistakes") else "bank"
+            if "mcp_server_name" in valid_dt:
+                mn = re.sub(r"[^a-zA-Z0-9_-]", "", str(valid_dt["mcp_server_name"] or "kotonote"))[:48]
+                valid_dt["mcp_server_name"] = mn or "kotonote"
+            base.deeptutor = DeepTutorSettings(**{**asdict(base.deeptutor), **valid_dt})
         for scalar in (
             "summary_follow_lookup",
             "enable_fallback_llm",

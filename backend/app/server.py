@@ -21,6 +21,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .config import LLMTargetSettings, SettingsStore, detect_google_drive_archive_dir, estimate_cost_info
+from .deeptutor_bridge import (
+    launch_deeptutor_app,
+    probe_deeptutor,
+    register_kotonote_mcp_in_deeptutor,
+    sync_session_to_deeptutor,
+)
 from .recorder_supervisor import read_json, write_json_atomic
 from .runtime import BackendRuntime, exit_when_orphaned
 from .session_manager import CLOSE_ACCESS_ENDED, SessionManager
@@ -235,6 +241,24 @@ class ClearLocalAudioReq(BaseModel):
     force: bool = False
 
 
+class DeepTutorRegisterMcpReq(BaseModel):
+    base_url: Optional[str] = None
+    server_name: Optional[str] = None
+
+
+class DeepTutorSyncReq(BaseModel):
+    base_url: Optional[str] = None
+    kb_name: Optional[str] = None
+    notebook_name: Optional[str] = None
+    sync_knowledge_base: Optional[bool] = None
+    sync_notebook: Optional[bool] = None
+    sync_practice_quiz: Optional[bool] = None
+    sync_task_board: Optional[bool] = None
+    quiz_count: Optional[int] = None
+    quiz_target: Optional[str] = None
+    regenerate_quiz: bool = False
+
+
 class StopSessionReq(BaseModel):
     generate_summary: bool = False
 
@@ -375,7 +399,7 @@ async def bootstrap(role: str = Depends(verify_token)) -> dict[str, Any]:
     latest_id = sessions[0]["id"] if sessions else None
     settings = settings_store.current.to_dict()
     if role != "mac":
-        for private in ("agy_path", "codex_path", "google_drive_dir"):
+        for private in ("agy_path", "codex_path", "google_drive_dir", "deeptutor"):
             settings.pop(private, None)
     return {
         "settings": settings,
@@ -903,6 +927,104 @@ async def open_in_finder(session_id: str, target: str = Query(default="local")) 
     path = meta["cloud_archive_path"] if (target == "cloud" and meta.get("cloud_archive_path")) else meta["dir_path"]
     subprocess.Popen(["/usr/bin/open", path])
     return {"ok": True, "path": path}
+
+
+@app.get("/api/deeptutor/status", dependencies=[Depends(verify_mac_only)])
+async def deeptutor_status(base_url: Optional[str] = Query(default=None)) -> dict[str, Any]:
+    cfg = settings_store.current.deeptutor
+    url = (base_url or cfg.base_url or "http://127.0.0.1:18801").strip()
+    info = await probe_deeptutor(url, mcp_server_name=cfg.mcp_server_name)
+    info["settings"] = settings_store.current.to_dict().get("deeptutor", {})
+    return info
+
+
+@app.post("/api/deeptutor/launch", dependencies=[Depends(verify_mac_only)])
+async def deeptutor_launch() -> dict[str, Any]:
+    return launch_deeptutor_app()
+
+
+@app.post("/api/deeptutor/register-mcp", dependencies=[Depends(verify_mac_only)])
+async def deeptutor_register_mcp(req: DeepTutorRegisterMcpReq, request: Request) -> dict[str, Any]:
+    cfg = settings_store.current.deeptutor
+    url = (req.base_url or cfg.base_url or "http://127.0.0.1:18801").strip()
+    sname = (req.server_name or cfg.mcp_server_name or "kotonote").strip()
+    port = request.url.port or SERVER_PORT
+    res = await register_kotonote_mcp_in_deeptutor(
+        base_url=url,
+        server_name=sname,
+        kotonote_base_url=f"http://127.0.0.1:{port}",
+        data_dir=index_db.data_dir,
+        support_dir=settings_store.support_dir,
+        backend_cwd=ROOT_DIR / "backend",
+    )
+    if res.get("ok"):
+        cur = settings_store.current.to_dict()
+        cur.setdefault("deeptutor", {})
+        cur["deeptutor"]["base_url"] = url
+        cur["deeptutor"]["mcp_server_name"] = res["server_name"]
+        settings_store.update(cur)
+    return res
+
+
+@app.post("/api/sessions/{session_id}/sync-deeptutor", dependencies=[Depends(verify_mac_only)])
+async def sync_session_deeptutor(
+    session_id: str, req: DeepTutorSyncReq, request: Request
+) -> dict[str, Any]:
+    try:
+        meta, storage, _ = manager.open_storage(session_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    # Persist user's latest DeepTutor preferences cleanly
+    cur = settings_store.current.to_dict()
+    dt = cur.setdefault("deeptutor", {})
+    if req.base_url is not None and req.base_url.strip():
+        dt["base_url"] = req.base_url.strip().rstrip("/")
+    if req.kb_name is not None and req.kb_name.strip():
+        dt["kb_name"] = req.kb_name.strip()
+    if req.notebook_name is not None and req.notebook_name.strip():
+        dt["notebook_name"] = req.notebook_name.strip()
+    if req.sync_knowledge_base is not None:
+        dt["sync_knowledge_base"] = bool(req.sync_knowledge_base)
+    if req.sync_notebook is not None:
+        dt["sync_notebook"] = bool(req.sync_notebook)
+    if req.sync_practice_quiz is not None:
+        dt["sync_practice_quiz"] = bool(req.sync_practice_quiz)
+    if req.sync_task_board is not None:
+        dt["sync_task_board"] = bool(req.sync_task_board)
+    if req.quiz_count is not None:
+        dt["quiz_count"] = req.quiz_count
+    if req.quiz_target is not None:
+        dt["quiz_target"] = req.quiz_target
+    updated_settings = settings_store.update(cur)
+
+    port = request.url.port or SERVER_PORT
+    loop = asyncio.get_running_loop()
+
+    def _broadcast_usage(usage_summary: dict[str, Any]) -> None:
+        loop.create_task(
+            manager.broadcast({"type": "ai_usage_updated", "session_id": session_id, "usage": usage_summary})
+        )
+
+    return await sync_session_to_deeptutor(
+        meta=meta,
+        storage=storage,
+        settings=updated_settings,
+        llm_engine=manager.llm,
+        base_url=req.base_url,
+        kb_name=req.kb_name,
+        notebook_name=req.notebook_name,
+        sync_kb=req.sync_knowledge_base,
+        sync_notebook=req.sync_notebook,
+        sync_practice=req.sync_practice_quiz,
+        sync_tasks=req.sync_task_board,
+        quiz_count=req.quiz_count,
+        quiz_target=req.quiz_target,
+        regenerate_quiz=req.regenerate_quiz,
+        kotonote_base_url=f"http://127.0.0.1:{port}",
+        mirror_root=index_db.data_dir / "deeptutor_mirror",
+        on_usage_recorded=_broadcast_usage,
+    )
 
 
 @app.post("/api/shutdown", dependencies=[Depends(verify_mac_only)])

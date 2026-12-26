@@ -33,7 +33,10 @@
 - **全课连续原声回放（HTTP `206` Range 流式跳转）**：点击任意时间戳（字幕、疑难本或笔记中的 `[HH:MM:SS]`）即从前 1.2 秒起连续播放整节课原声，支持整课进度条任意拖拽与 **`1.0× / 1.25× / 1.5× / 2.0× / 0.8×`** 倍速切换。
 - **课后 5 板块结构化笔记**：按 30 分钟 Map-Reduce 分批提炼并去重（课程脉络、今日生词、核心语法、疑难回顾、作业与预告），支持断点续跑与一键复制/导出 `.md`。
 
-### 5. iPad 局域网无线协同 & Google Drive 一键归档
+### 5. iPad 局域网无线协同、Open DeepTutor 双向联动 & Google Drive 归档
+- **🎓 Open DeepTutor 双向联动**：内置「🎓 DeepTutor 联动中心」，原生对接本机 [Open DeepTutor](https://github.com/HKUDS/DeepTutor)（默认 `http://127.0.0.1:18801`）：
+  - **课后一键四路同步**：自动将本课 5 板块笔记、逐字稿、讲义/板书 OCR 增量上传至 DeepTutor **知识库（Knowledge Base）**（并同步维护不含大 WAV 的纯净本地 Markdown 镜像）；写入 **笔记本（Notebooks）**；由 AI 按本课生词/语法/疑难本自动生成日语单选、判断与造句题并导入 **刷题队列（Practice Bank / Mistakes）**；提取第 5 板块作业自动去重创建 **任务板（Task Board）** 卡片。
+  - **双向 MCP 反查（`backend/app/mcp_server.py`）**：零依赖标准 JSON-RPC 2.0 stdio MCP Server，支持一键注册到 DeepTutor（也兼容 Claude Desktop / Cursor / Antigravity），提供 `list_lessons`、`search_lectures`、`get_lesson_summary`、`get_lesson_transcript`、`get_lesson_lookups`、`get_board_snapshots` 6 个工具；在 DeepTutor 对话中检索历史课原话时自动附带 `/?session=<id>&t=<sec>` 时间戳链接，点击即跳回 KotoNote 定位原句并播放老师原声。
 - **iPad 双屏协同**：默认关闭局域网访问；开启后通过原生离线 CoreImage（`kotonote-qr`）生成带随机独立令牌的二维码（自动优先物理 Wi-Fi `en0` 并跳过 VPN/Clash 虚拟网段）。iPad Safari 扫码即可跟看字幕、触控/Pencil 划词查 AI、调用摄像头 **「📷 拍板书」** 自动按时间戳钉入时间轴并同步提取 OCR 热词。
 - **课程命名与 Google Drive 压缩归档**：自动递增课次或从讲义提取课名；支持调用 macOS 原生 `afconvert` 将 16 kHz WAV 压缩约 5.6 倍为 48 kbps AAC `.m4a`（4 小时约 80 MB），连同双版本逐字稿、笔记、疑难本与 `板书截图/` 归档至 Google Drive 桌面盘，校验完整后可安全释放本地 WAV。
 
@@ -88,6 +91,9 @@ bash scripts/build_app.sh
 
 # 3. 离线振假名、4 层安全护栏（含罗马音转假名）、自适应 VAD、HTTP 206 回放与 Token 统计
 ./backend/.venv/bin/python scripts/test_furigana_and_proofread.py
+
+# 4. Open DeepTutor 双向联动（Markdown 镜像、AI 出题 CSV、stdio MCP Server 与权限网关）
+./backend/.venv/bin/python scripts/test_deeptutor_integration.py
 ```
 
 ---
@@ -113,6 +119,8 @@ kotonote/
 │   │   ├── storage.py           # WAL SQLite、防抖双逐字稿、覆盖区间表与时间轴事件
 │   │   ├── recorder_supervisor.py # 录音进程托管与崩溃无缝接管
 │   │   ├── session_manager.py   # 课程全生命周期、增量改写调度与事件广播
+│   │   ├── deeptutor_bridge.py  # Open DeepTutor 四路同步、AI 日语出题与 MCP 一键注册
+│   │   ├── mcp_server.py        # 零依赖 JSON-RPC 2.0 stdio MCP Server（6 个课堂反查工具）
 │   │   └── server.py            # FastAPI + WebSocket + HTTP 206 流式回放 + 局域网安全网关
 │   └── requirements.lock
 ├── frontend/          # 无构建纯原生 HTML/CSS/ES Module 界面（兼顾 macOS 桌面与 iPad 触控）
